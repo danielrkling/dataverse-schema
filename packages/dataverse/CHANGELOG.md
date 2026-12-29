@@ -2,6 +2,16 @@
 
 All notable changes to `dataverse-schema` are documented here.
 
+## 2.1.1
+
+### Changed
+
+- Corrected README examples and JSDoc: Standard Schema validation support,
+  nullable field inference, `createRecord` return shape, client query option
+  signatures, and batch/changeset caveats.
+- Browser test harness now supports suite teardown (runs even after failures)
+  and includes the opt-in metadata provisioning suite.
+
 ## 2.1.0
 
 ### Added

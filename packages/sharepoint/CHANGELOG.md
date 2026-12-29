@@ -2,6 +2,14 @@
 
 All notable changes to `sharepoint-schema` are documented here.
 
+## 0.1.2
+
+### Changed
+
+- Expanded README documentation: item comments channel, reference write and
+  expand semantics, query-builder behavior, and Standard Schema dependency note.
+- Corrected JSDoc examples and `writeShape` descriptions.
+
 ## 0.1.1
 
 ### Fixed

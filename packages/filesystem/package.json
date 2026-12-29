@@ -1,6 +1,6 @@
 {
   "name": "filesystem-schema",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A schema library for using the File System Access API as a local database — folders as tables, JSON files as records",
   "type": "module",
   "sideEffects": false,

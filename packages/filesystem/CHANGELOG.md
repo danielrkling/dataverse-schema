@@ -2,6 +2,14 @@
 
 All notable changes to `filesystem-schema` are documented here.
 
+## 0.1.2
+
+### Changed
+
+- Clarified README and JSDoc details: single-file table location, retry policy
+  scope, history/timestamp emission, `json()` runtime nullability, and sync
+  compatibility notes.
+
 ## 0.1.1
 
 ### Fixed
