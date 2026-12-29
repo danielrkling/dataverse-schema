@@ -243,8 +243,8 @@ export class FileSystemDatabase {
   }
 
   /**
-   * Creates a single-file table: every record lives in one JSON array file at
-   * the root of the database.
+   * Creates a single-file table: every record lives in one JSON array file
+   * inside the table folder (`<name>/data.json` by default).
    */
   singleFileTable<TFields extends Record<string, FieldBase<any>>>(
     options: Omit<FileSystemSingleFileTableOptions<TFields>, "db">,

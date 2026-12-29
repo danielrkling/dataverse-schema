@@ -10,10 +10,10 @@ Structurally mirrors the [dataverse-schema](../dataverse) package's API conventi
 npm i sharepoint-schema
 ```
 
-> **Type inference note:** the `json()` field validates and infers via [Standard Schema](https://github.com/standard-schema/standard-schema). To use it, `@standard-schema/spec` and a Standard-Schema library ([valibot](https://valibot.dev/), Zod, or ArkType) must be resolvable from your app — without them, schema-based type inference silently degrades to `any`:
+> **Type inference note:** the `json()` field validates and infers via [Standard Schema](https://github.com/standard-schema/standard-schema). `@standard-schema/spec` is already a dependency of this package; install a Standard-Schema library ([valibot](https://valibot.dev/), Zod, or ArkType) to supply a schema — without one, schema-based type inference silently degrades to `any`:
 >
 > ```bash
-> npm i @standard-schema/spec valibot
+> npm i valibot
 > ```
 
 ## Quick Start
@@ -103,7 +103,7 @@ Reference details:
 
 - **person** reads flatten every wire shape (`{ Id, Title, EMail }` expanded, plain number, legacy `"2;#Name"`) to `{ id, name?, email? }`; **email only appears when the field was expanded** with `EMail`
 - **lookup** reads give `{ id, title? }` — the target's display value. A lookup never carries an email (that's `SP.FieldUser` territory), so `Lookup` and `Person` are deliberately separate types
-- **writes** go under SharePoint's derived `<Name>Id` property: single references send a plain numeric id (or `{ id }` / `{ results: [...] }` shapes are accepted), collections send `{ results: [...] }`. Pass `writeShape: "typed"` to send `SP.FieldUserValue`/`SP.FieldLookupValue` objects instead
+- **writes** go under SharePoint's derived `<Name>Id` property: single references accept `{ id }` (or `null` to clear) and send a plain numeric id; collections accept an array of `{ id }` and send `{ results: [...] }` on the wire. Pass `writeShape: "typed"` to send `SP.FieldUserValue`/`SP.FieldLookupValue` objects instead
 
 Phantom `T` properties (parity with the Dataverse package) give type-only inference without importing field maps:
 
@@ -139,7 +139,7 @@ const draft = await Tasks.query()
 ```
 
 - `.select()` takes an **object pick** — the built query's result type is fixed to exactly the picked fields (per field kind)
-- **reference fields self-expand** with standard carve-outs — person/people get `Id,Title,EMail`, lookups get `Id,Title` — no separate `.expand()` needed. `.expand({...})` only adds/overrides properties
+- **reference fields self-expand** with standard carve-outs — person/people get `Id,Title,EMail`, lookups get `Id,Title` — no separate `.expand()` needed. `.expand({...})` appends additional properties to the standard carve-outs (union)
 - free-function comparators: `eq/ne/gt/ge/lt/le/contains/startsWith/endsWith` (take a field ref + value; no ref methods), plus `and/or/not/isNull/isNotNull`
 - `.build()` renders the OData v3 string; `getRecords`/`getRecord` also accept a built `SPQuery` (or its `.build()` string) directly
 
@@ -186,10 +186,37 @@ Notes:
 - `overwrite` defaults `true` when passing `{ data }` (that's the explicit opt-in); `document({ overwrite: false })` fails on duplicate names instead
 - there is no "clear content" operation; large-file resumable sessions are out of scope
 
+## Item comments
+
+`comments()` declares the modern list activity-feed comments. Comments live outside the item
+object (`.../Items(id)/Comments`) and are never part of `$select` or an item body:
+
+```typescript
+const Tasks = new SharePointTable({
+  client,
+  listTitle: "Tasks",
+  listItemEntityTypeFullName: "SP.Data.TasksListItem",
+  fields: { id: primaryKey(), title: title(), feed: comments() },
+});
+
+// getRecord populates `feed` via one follow-up Comments call;
+// getRecords leaves the feed key absent (no N+1 fetches).
+const task = await Tasks.getRecord(12);
+const thread = await Tasks.getComments(12);
+
+// Writes are append-only; there is no comment update on this REST surface.
+const added = await Tasks.addComment(12, "Take a look @mention{0}!", ["a@contoso.com"]);
+await Tasks.deleteComment(12, added.id);
+```
+
+Passing a comments value to `createRecord`/`updateRecord` throws. For replies/likes, use the
+raw REST surface via `client.fetch` (for example the item's `Comments` path with `$expand=replies`).
+Provisioning skips `comments()`.
+
 ## Etags and concurrency
 
 - reads hoist `__metadata.etag` to the `$etag` property
-- **write precedence**: explicit `options.ifMatch` → the record's `$etag` → `If-Match: *` (unconditional, so a header-less MERGE can't trip an implicit blank-etag 412)
+- **write precedence on updates (`updateRecord`/MERGE)**: explicit `options.ifMatch` → the record's `$etag` → `If-Match: *` (unconditional, so a header-less MERGE can't trip an implicit blank-etag 412). `deleteRecord` forwards only an explicit `options.ifMatch` and otherwise deletes unconditionally
 
 ## Tables and the sync engine
 
@@ -217,20 +244,21 @@ const outcome = await provisionList(client, Tasks, {
 await createList(client, { title: "Tasks" });
 await applyListFields(client, "Tasks", [
   defineField(Tasks.fields.description),
-  defineText(Tasks.fields.description),   // ← or pick per-kind definers
+  // or pick per-kind definers directly:
+  // defineText(Tasks.fields.description),
 ]);
 
 // Lifecycle helpers: deleteList(client, "Tasks"), renameList(client, "Tasks", "Tasks v2")
 ```
 
-Strictness: anything the legacy surface can't express throws — `document()` columns (the file *is* the item), the built-in `Id`/`Title` columns (skipped, not created), choice/multiChoice fields lacking `choices`, and lookup fields without `targetListId`. A same-name existing column with a different stored type throws (schema drift) rather than silently re-narrowing.
+Strictness: anything the legacy surface can't express throws — `choice`/`multiChoice` fields lacking `choices`, and lookup/multiLookup fields without `options.listId` (or `lookupListIds[fieldKey]` via `provisionList`). `document()` columns (the file *is* the item), `comments()` channels (a platform feature), and the built-in `Id`/`Title` columns are skipped by `defineField` (not created), and `applyListFields` ignores those `undefined` entries. A same-name existing column with a different stored `FieldTypeKind` throws (schema drift) rather than silently re-narrowing.
 
 ## Development
 
 ```bash
 # from the repository root
 npm test          # all workspaces
-npm run typecheck # both packages
+npm run typecheck # all workspace packages
 
 cd packages/sharepoint
 npx vitest run    # this package's tests only

@@ -8,7 +8,7 @@ they use ambient auth (`location.origin`) — no tokens or config needed.
 1. Build + commit the bundle:
 
    ```bash
-   npm run build:browser-test   # → test/browser/dist/browser-test.js
+   npm run build:browser-test   # → test/browser/dist/browser-test.js + browser-db-test.js
    ```
 
 2. Open any page in your Dataverse org, open devtools, paste:
@@ -33,6 +33,10 @@ they use ambient auth (`location.origin`) — no tokens or config needed.
 - **"Sweep orphaned test data"** deletes *any* record whose `nnsyc200_name`
   starts with `'dvt'` — use this if a run was interrupted mid-flight.
 - A full run creates roughly 15–25 short-lived records.
+- The **opt-in** `provision` suite is different: it creates a uniquely named
+  custom table (`nnsyc200_prov<run>`) and deletes it in the suite's `teardown`.
+  It only runs with `allowProvisioning: true` / `?provision=1` and needs System
+  Customizer or System Administrator.
 
 ## Suites
 
@@ -47,6 +51,7 @@ they use ambient auth (`location.origin`) — no tokens or config needed.
 | Functions & actions | WhoAmI shape, RetrieveTotalRecordCount, RetrieveVersion, RetrieveChoices* |
 | Bulk operations | seeded bulk rows, updateMultiple, count aggregate, deleteMultiple |
 | Error handling | missing→null, 404 DataverseHttpError, client-side invalid-choice throw, 412 precondition |
+| Metadata provisioning (opt-in) | `planProvision`/`provision` create a real table + string/integer/date/choice/lookup/file/image columns, assert the derived entity set and primary key, idempotent re-plan, type-conflict detection, `publishTables`; teardown deletes the table |
 
 \* skips unless configured below.
 
@@ -77,6 +82,18 @@ window.__DV_TEST_CONFIG__ = {
 URL params also work and win over the window config:
 `?suites=errors,bulk&autorun=1&altkey=nnsyc200_text&optionset=nnsyc200_month`
 
+The provisioning suite is opt-in because it changes metadata:
+
+```js
+window.__DV_TEST_CONFIG__ = { allowProvisioning: true }
+// or: ?suites=provision&provision=1
+```
+
+It requires System Customizer or System Administrator. It creates one custom
+table per suite run (`nnsyc200_prov<run>`), deletes it when the suite finishes
+(even after failures), and publishes the deletion. If a run is interrupted
+before teardown, delete the leftover `nnsyc200_prov*` table in the maker portal.
+
 ## Results export
 
 After a run: **Copy JSON results** / **Copy Markdown results** buttons put a structured
@@ -90,10 +107,10 @@ A second bundle exercises the tanstack-db integration
 exercises the library. It reuses the same reporter/runner/fixtures and the same
 `dvt*` data stem + sweep, so it is safe to run in the same org.
 
-Build it with:
+Build it with the same script (it builds both browser bundles):
 
 ```bash
-npm run build:browser-db-test   # → test/browser/dist/browser-db-test.js
+npm run build:browser-test   # → test/browser/dist/browser-db-test.js
 ```
 
 Load it the same way as the core bundle (separate `<script>` tag):
@@ -116,7 +133,7 @@ disconnection is required.
 | Suite | Covers |
 |---|---|
 | Online collection | `syncCollectionOptions` builds a `Collection`; `forceSync()` pulls external changes; insert/update/delete through the collection round-trip to Dataverse; `utils.table` wiring |
-| Offline queue | `SyncEngine` + `createCollectionOptions`; online insert flushes immediately; offline insert is queued in IndexedDB and NOT sent; `online` event flushes the queue; `getQueueCount`/`getErroredMutations`; retry + discard of errored mutations |
+| Offline queue | `SyncEngine` + `offlineCollectionOptions`; online insert flushes immediately; offline insert is queued in IndexedDB and NOT sent; `online` event flushes the queue; `getQueueCount`/`getErroredMutations`; retry + discard of errored mutations |
 | Cross-tab | Two collections on the same `SyncEngine` observe each other via `BroadcastChannel` (`MUTATIONS_ADDED` / `ABORT_ACTIVE_FETCHES`) |
 | Cross-tab (online) | Same propagation for the online `syncCollectionOptions` collection, which now also uses a `BroadcastChannel` keyed by the collection id |
 | Durability | A queued offline mutation survives reopening the same DB name (IndexedDB persistence) and flushes on reconnect; the cache store is rebuilt after a fresh sync |

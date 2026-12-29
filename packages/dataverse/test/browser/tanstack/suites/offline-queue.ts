@@ -11,7 +11,7 @@ export const offlineQueueSuite: Suite = {
   title: "Offline mutation queue (SyncEngine)",
   tests: (ctx) => [
     {
-      name: "createCollectionOptions builds a collection backed by the sync DB",
+      name: "offlineCollectionOptions builds a collection backed by the sync DB",
       fn: async () => {
         const db = makeSyncDB([ctx.tables.TestTable, ctx.tables.TestTable0])
         const restoreVis = forceVisible()

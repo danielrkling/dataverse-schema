@@ -173,11 +173,18 @@
         return "";
       }).filter(Boolean).join(",");
     }
+    /** Merges per-operation preferences with the client defaults without duplicates. */
+    _mergePrefer(required = [], excluded = []) {
+      const keyOf = (value) => value.split("=")[0].trim().toLowerCase();
+      const replaced = new Set([...required, ...excluded].map(keyOf));
+      const merged = this._resolvePrefer(this.options.prefer ?? []).split(",").map((value) => value.trim()).filter((value) => value && !replaced.has(keyOf(value)));
+      merged.push(...required);
+      return merged.join(",");
+    }
     async *_iteratePages(resource, pageSize, signal) {
       const extraHeaders = {};
       if (pageSize) {
-        const basePrefer = this._resolvePrefer(this.options.prefer ?? []);
-        extraHeaders["Prefer"] = basePrefer ? `${basePrefer},odata.maxpagesize=${pageSize}` : `odata.maxpagesize=${pageSize}`;
+        extraHeaders["Prefer"] = this._mergePrefer([`odata.maxpagesize=${pageSize}`]);
       }
       let nextLink = resource;
       while (nextLink) {
@@ -211,7 +218,7 @@
           signal: options.signal
         });
       } catch (error) {
-        if (error?.code === "0x80060891") return null;
+        if (error?.status === 404 || error?.code === "0x80060891" || error?.body?.code === "0x80060891") return null;
         throw error;
       }
     }
@@ -275,9 +282,12 @@
       if (options.overriddenCreatedOn !== void 0) {
         value = { ...value, overriddencreatedon: toTimestampValue(options.overriddenCreatedOn) };
       }
+      const prefer = returnRepresentation ? this._mergePrefer(["return=representation"]) : this._mergePrefer([], ["return=representation"]);
       const result = await this.fetch(this._resource(getName(entitySetName), options.query), {
         method: "POST",
-        ...returnRepresentation ? { headers: { Prefer: "return=representation" } } : {},
+        // An explicit empty value also suppresses a client-level
+        // return=representation when the caller opted out.
+        ...prefer || this.options.prefer?.length ? { headers: { Prefer: prefer } } : {},
         body: JSON.stringify(value),
         signal: options.signal
       });
@@ -295,7 +305,7 @@
      *   { name: "Updated Name", revenue: 75000 })
      */
     async patchRecord(entitySetName, id, value, options = {}) {
-      const extraHeaders = { Prefer: "return=representation" };
+      const extraHeaders = { Prefer: this._mergePrefer(["return=representation"]) };
       if (options.ifMatch) extraHeaders["If-Match"] = options.ifMatch;
       if (options.ifNoneMatch) extraHeaders["If-None-Match"] = options.ifNoneMatch;
       return this.fetch(this._resource(`${getName(entitySetName)}(${id})`, options.query), {
@@ -459,6 +469,17 @@
       });
       return childId;
     }
+    /** Adds a record to a collection-valued navigation property (`POST .../$ref`). */
+    async associateCollectionRecord(entitySetName, parentId, propertyName, childEntitySetName, childId, options) {
+      await this.fetch(`${getName(entitySetName)}(${parentId})/${getName(propertyName)}/$ref`, {
+        method: "POST",
+        body: JSON.stringify({
+          "@odata.id": `${this.options.url}/api/data/v9.2/${getName(childEntitySetName)}(${childId})`
+        }),
+        ...options
+      });
+      return childId;
+    }
     /**
      * Dissociates two records. If childId is omitted, all references are removed.
      *
@@ -529,7 +550,7 @@
       const promises = [];
       for (const id of childIds) {
         if (!currentIds.includes(id)) {
-          promises.push(this.associateRecord(entitySetName, parentId, propertyName, childEntitySetName, id));
+          promises.push(this.associateCollectionRecord(entitySetName, parentId, propertyName, childEntitySetName, id));
         }
       }
       for (const id of currentIds) {
@@ -685,7 +706,7 @@
       }
       if (!tx) return;
       const batchId = crypto.randomUUID();
-      const body = [tx.map((v, i) => [`--batch_${batchId}`, v]), `--batch_${batchId}--`].flat(10).join("\n");
+      const body = [tx.map((v) => [`--batch_${batchId}`, v]), `--batch_${batchId}--`].flat(10).join("\r\n");
       const result = await this.fetch("$batch", {
         method: "POST",
         headers: {
@@ -696,15 +717,24 @@
       return result;
     }
     _batchRequestLine(resource, method, options) {
-      const lines = [`${method} /api/data/v9.2/${resource} HTTP/1.1`];
-      const contentType = options.headers?.["Content-Type"];
-      if (contentType) lines.push(`Content-Type: ${contentType}`);
+      const verb = (method ?? "GET").toUpperCase();
+      const lines = [`${verb} /api/data/v9.2/${resource} HTTP/1.1`];
+      const headers = new Headers(options.headers);
+      if (options.body != null && !headers.has("Content-Type")) {
+        headers.set("Content-Type", "application/json; type=entry");
+      }
+      headers.forEach((value, name) => lines.push(`${name}: ${value}`));
       lines.push("", options.body?.toString() ?? "");
       return lines;
     }
     _processBatch(resource, options) {
       if (!this._batchTxs) return false;
-      this._batchTxs.push(this._batchRequestLine(resource, options.method, options));
+      this._batchTxs.push([
+        "Content-Type: application/http",
+        "Content-Transfer-Encoding: binary",
+        "",
+        this._batchRequestLine(resource, options.method, options)
+      ]);
       return true;
     }
     _changeSetTxs = null;
@@ -746,12 +776,11 @@
     _processChangeset(resource, options) {
       if (!this._batchTxs) return false;
       if (!this._changeSetTxs) return false;
-      this._changeSetTxs.push([
-        `${options.method} /api/data/v9.2/${resource} HTTP/1.1`,
-        `Content-Type: application/json; type=entry`,
-        "",
-        options.body?.toString() ?? ""
-      ]);
+      const method = (options.method ?? "GET").toUpperCase();
+      if (method === "GET" || method === "HEAD") {
+        throw new Error("GET/HEAD requests are not allowed inside a changeset");
+      }
+      this._changeSetTxs.push(this._batchRequestLine(resource, options.method, options));
       return true;
     }
   }
@@ -960,11 +989,53 @@
   function escapeXml(value) {
     return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
   }
+  const INVERTED_OPERATORS = {
+    eq: "ne",
+    ne: "eq",
+    gt: "le",
+    ge: "lt",
+    lt: "ge",
+    le: "gt"
+  };
+  function invertedOperator(operator) {
+    const inverted = INVERTED_OPERATORS[operator];
+    if (!inverted) throw new Error(`FetchXML does not support negating the "${operator}" comparison`);
+    return inverted;
+  }
+  function renderNegatedFetchXml(node) {
+    const fieldName = (path) => fieldPathName(path, "fetchXml");
+    switch (node.type) {
+      case "comparison": {
+        if (node.value === null && (node.operator === "eq" || node.operator === "ne")) {
+          return `<condition attribute="${escapeXml(fieldName(node.field))}" operator="${node.operator === "eq" ? "not-null" : "null"}" />`;
+        }
+        return `<condition attribute="${escapeXml(fieldName(node.field))}" operator="${escapeXml(invertedOperator(node.operator))}" value="${node.value === null ? "" : escapeXml(String(node.value))}" />`;
+      }
+      case "null":
+        return `<condition attribute="${escapeXml(fieldName(node.field))}" operator="${node.positive ? "not-null" : "null"}" />`;
+      case "compare":
+        return `<condition attribute="${escapeXml(fieldName(node.field))}" operator="${escapeXml(invertedOperator(node.operator))}" valueof="${escapeXml(fieldName(node.otherField))}" />`;
+      case "and":
+      case "or": {
+        if (node.conditions.length === 0) return "";
+        const type = node.type === "and" ? "or" : "and";
+        return `<filter type="${type}">${node.conditions.map(renderNegatedFetchXml).join("")}</filter>`;
+      }
+      case "not":
+        return renderFilterFetchXml(node.condition);
+      default:
+        throw new Error(`FetchXML does not support negating ${node.type} expressions`);
+    }
+  }
   function renderFilterFetchXml(node) {
     const fieldName = (path) => fieldPathName(path, "fetchXml");
     switch (node.type) {
-      case "comparison":
+      case "comparison": {
+        if (node.value === null && (node.operator === "eq" || node.operator === "ne")) {
+          return `<condition attribute="${escapeXml(fieldName(node.field))}" operator="${node.operator === "eq" ? "null" : "not-null"}" />`;
+        }
         return `<condition attribute="${escapeXml(fieldName(node.field))}" operator="${escapeXml(node.operator)}" value="${node.value === null ? "" : escapeXml(String(node.value))}" />`;
+      }
       case "null":
         return `<condition attribute="${escapeXml(fieldName(node.field))}" operator="${node.positive ? "null" : "not-null"}" />`;
       case "contains":
@@ -991,7 +1062,7 @@
       case "or":
         return node.conditions.length === 0 ? "" : `<filter type="or">${node.conditions.map(renderFilterFetchXml).join("")}</filter>`;
       case "not":
-        return `<filter type="and"><filter type="or">${renderFilterFetchXml(node.condition)}</filter></filter>`;
+        return renderNegatedFetchXml(node.condition);
     }
   }
 
@@ -1724,6 +1795,18 @@
      */
     schema;
     primaryKey;
+    /** Canonical schema name, when declared. */
+    schemaName;
+    /** Human-readable label. */
+    displayName;
+    /** Plural label. */
+    displayCollectionName;
+    /** Longer explanation. */
+    description;
+    /** Ownership model (default `"UserOwned"`). */
+    ownership;
+    /** Field key of the primary name column, when declared. */
+    primaryName;
     /**
      * @param options Options including the DataverseClient, entity set name, logical name, and field definitions.
      */
@@ -1732,6 +1815,12 @@
       this.entitySetName = options.entitySetName;
       this.logicalName = options.logicalName;
       this.fields = options.fields;
+      this.schemaName = options.schemaName;
+      this.displayName = options.displayName;
+      this.displayCollectionName = options.displayCollectionName;
+      this.description = options.description;
+      this.ownership = options.ownership ?? "UserOwned";
+      this.primaryName = options.primaryName;
       this.schema = options.schema ?? composeFieldSchemas(this.fields);
       if (options.primaryKey) {
         this.primaryKey = options.primaryKey;
@@ -1772,7 +1861,7 @@
       });
     }
     getAlternateKeys(value) {
-      return Object.entries(value).map((kv) => `${this.fields[kv[0]].logicalName}=${kv[1]}`).join(",");
+      return Object.entries(value).map(([key, entry]) => `${this.fields[key].logicalName}=${wrapString(entry)}`).join(",");
     }
     /**
      * Retrieves multiple records from the table, with optional filtering, sorting, and paging.
@@ -1932,7 +2021,9 @@
     async associateRecord(key, id, childId) {
       const prop = this.fields[key];
       if (prop.kind === "navigation") {
-        return this.client.associateRecord(
+        const associate = prop.type === "collection" || prop.type === "collectionIds" ? this.client.associateCollectionRecord : this.client.associateRecord;
+        return associate.call(
+          this.client,
           this.entitySetName,
           id,
           prop.schemaName,
@@ -2381,21 +2472,31 @@
     logicalName;
     fromDataverseName;
     toDataverseName;
+    /** Human-readable label (from the `displayName` option). */
+    displayName;
+    /** Longer explanation (from the `description` option). */
+    description;
     kind;
     type;
     schema;
     #getDefault;
     #readOnly;
     #nullable;
+    #required;
+    #system;
     constructor(name, definition, options) {
       this.schemaName = name;
       this.logicalName = name.toLowerCase();
       this.fromDataverseName = this.logicalName;
       this.toDataverseName = this.logicalName;
+      this.displayName = options?.displayName;
+      this.description = options?.description;
       const defaultValue = options && Object.hasOwn(options, "default") ? options.default : definition.defaultValue;
       this.#getDefault = asDefaultFactory(defaultValue);
       this.#readOnly = options?.system === true || options?.readonly === true;
       this.#nullable = definition.nullable ?? false;
+      this.#required = options?.required === true;
+      this.#system = options?.system === true;
       const baseSchema = options?.schema ?? definition.schema;
       const withNull = this.#nullable ? nullableOf(baseSchema) : baseSchema;
       this.schema = options?.required ? requiredOf(withNull) : withNull;
@@ -2405,6 +2506,14 @@
     }
     getReadOnly() {
       return this.#readOnly;
+    }
+    /** Whether `required: true` was set (validation-only; provisioning maps it to `ApplicationRequired`). */
+    getRequired() {
+      return this.#required;
+    }
+    /** Whether `system: true` was set. System fields are server-managed and never provisioned. */
+    getSystem() {
+      return this.#system;
     }
     isNullable() {
       return this.#nullable;
@@ -2429,8 +2538,14 @@
   class BooleanField extends FieldBase {
     kind = "value";
     type = "boolean";
+    /** Label of the `true` option (provisioned as `TrueOption`). */
+    trueLabel;
+    /** Label of the `false` option (provisioned as `FalseOption`). */
+    falseLabel;
     constructor(name, options) {
       super(name, { defaultValue: false, schema: BOOLEAN_SCHEMA }, options);
+      this.trueLabel = options?.trueLabel ?? "True";
+      this.falseLabel = options?.falseLabel ?? "False";
     }
     transformValueFromDataverse(value) {
       if (typeof value === "string") return value.toLowerCase() === "true";
@@ -2440,12 +2555,21 @@
   class NumberField extends FieldBase {
     kind = "value";
     type = "number";
+    /** Dataverse column type used when provisioning (default `"decimal"`). */
+    columnType;
+    minValue;
+    maxValue;
+    precision;
     constructor(name, options) {
       super(name, {
         defaultValue: options?.system === true ? 0 : null,
         schema: NUMBER_SCHEMA,
         nullable: options?.system !== true
       }, options);
+      this.columnType = options?.columnType ?? "decimal";
+      this.minValue = options?.minValue;
+      this.maxValue = options?.maxValue;
+      this.precision = options?.precision;
     }
     transformValueFromDataverse(value) {
       if (value == null) return this.nullToRead();
@@ -2459,8 +2583,17 @@
   class StringField extends FieldBase {
     kind = "value";
     type = "string";
+    /** Dataverse `MaxLength` (default 200). */
+    maxLength;
+    /** Dataverse `FormatName` (default `"Text"`). */
+    format;
+    /** Dataverse `AutoNumberFormat`, when set. */
+    autoNumberFormat;
     constructor(name, options) {
       super(name, { defaultValue: "", schema: STRING_SCHEMA }, options);
+      this.maxLength = options?.maxLength ?? 200;
+      this.format = options?.format ?? "Text";
+      this.autoNumberFormat = options?.autoNumberFormat;
     }
     transformValueFromDataverse(value) {
       return value ?? this.getDefault();
@@ -2658,6 +2791,12 @@
   class ImageField extends FieldBase {
     kind = "value";
     type = "image";
+    /** Dataverse `MaxSizeInKB` (default 10240). */
+    maxSizeInKB;
+    /** Whether the full-size image is stored alongside the thumbnail. */
+    canStoreFullImage;
+    /** Whether this column is the table's primary image. */
+    isPrimaryImage;
     constructor(name, options) {
       super(name, {
         defaultValue: null,
@@ -2667,6 +2806,9 @@
           data: optionalOf(nullableOf(BLOB_SCHEMA))
         }))
       }, options);
+      this.maxSizeInKB = options?.maxSizeInKB ?? 10240;
+      this.canStoreFullImage = options?.canStoreFullImage ?? false;
+      this.isPrimaryImage = options?.primary ?? false;
     }
     transformValueFromDataverse(value, ctx) {
       if (value == null) return null;
@@ -2692,6 +2834,8 @@
   class FileField extends FieldBase {
     kind = "value";
     type = "file";
+    /** Dataverse `MaxSizeInKB` (default 32768). */
+    maxSizeInKB;
     constructor(name, options) {
       super(name, {
         defaultValue: null,
@@ -2701,6 +2845,7 @@
           data: optionalOf(nullableOf(BLOB_SCHEMA))
         }))
       }, options);
+      this.maxSizeInKB = options?.maxSizeInKB ?? 32768;
       this.fromDataverseName = `${name}_name`;
     }
     transformValueFromDataverse(value, ctx) {
@@ -2768,6 +2913,10 @@
   class LookupIdProperty extends FieldBase {
     kind = "navigation";
     type = "lookupId";
+    /** Relationship schema name used when provisioning (default `<table>_<column>`). */
+    relationshipName;
+    /** Referenced primary key attribute used when provisioning (default `<target>id`). */
+    targetAttribute;
     #getTable;
     constructor(name, getTable, options) {
       super(name, {
@@ -2775,6 +2924,8 @@
         schema: GUID_SCHEMA,
         nullable: options?.system !== true
       }, options);
+      this.relationshipName = options?.relationshipName;
+      this.targetAttribute = options?.targetAttribute;
       this.#getTable = getTable;
       this.fromDataverseName = `_${this.logicalName}_value`;
       this.toDataverseName = `${this.schemaName}@odata.bind`;
@@ -2858,12 +3009,18 @@
   class LookupProperty extends FieldBase {
     kind = "navigation";
     type = "lookup";
+    /** Relationship schema name used when provisioning (default `<table>_<column>`). */
+    relationshipName;
+    /** Referenced primary key attribute used when provisioning (default `<target>id`). */
+    targetAttribute;
     #getTable;
     constructor(name, getTable, options) {
       super(name, {
         defaultValue: null,
         schema: nullableOf(lazyOf(() => composeRecordSchema(schemasOf(getTable().fields))))
       }, options);
+      this.relationshipName = options?.relationshipName;
+      this.targetAttribute = options?.targetAttribute;
       this.#getTable = getTable;
       this.fromDataverseName = this.schemaName;
     }
@@ -3620,14 +3777,20 @@
     logical: "logicalName",
     nav: "collectionNav",
     altkey: "altKeyAttribute",
-    optionset: "globalOptionSet"
+    optionset: "globalOptionSet",
+    provision: "allowProvisioning"
   };
   function loadConfig() {
     const params = new URLSearchParams(location.search);
     const overrides = {};
     for (const [param, key] of Object.entries(paramMap)) {
       const value = params.get(param);
-      if (value) overrides[key] = value;
+      if (!value) continue;
+      if (key === "allowProvisioning") {
+        overrides.allowProvisioning = value === "1" || value.toLowerCase() === "true";
+      } else {
+        overrides[key] = value;
+      }
     }
     return { ...defaults, ...window.__DV_TEST_CONFIG__ ?? {}, ...overrides };
   }
@@ -3839,69 +4002,89 @@
         events.onSuiteStart?.(suite);
         this.base.fx.beginSuite(suite.name);
         const ctx = { ...this.base, state: {} };
-        let setupError;
-        const cases = (() => {
-          try {
-            return suite.tests(ctx);
-          } catch (e) {
-            setupError = e;
-            return [];
-          }
-        })();
-        if (setupError && cases.length === 0) {
-          const result = {
-            suite: suite.name,
-            suiteTitle: suite.title,
-            name: "suite test list failed to build",
-            status: "skip",
-            durationMs: 0,
-            error: `${messageOf$1(setupError)}
-${stackOf(setupError)}
-(does tests() read ctx.state? setup() runs later)`
-          };
-          results.push(result);
-          events.onTestEnd?.(result);
-          continue;
-        }
-        if (!setupError && suite.setup) {
-          try {
-            await suite.setup(ctx);
-          } catch (e) {
-            setupError = e;
-          }
-        }
-        for (const test of cases) {
-          events.onTestStart?.(suite, test);
-          const started = performance.now();
-          let result;
-          if (setupError) {
-            result = {
+        try {
+          let setupError;
+          const cases = (() => {
+            try {
+              return suite.tests(ctx);
+            } catch (e) {
+              setupError = e;
+              return [];
+            }
+          })();
+          if (setupError && cases.length === 0) {
+            const result = {
               suite: suite.name,
               suiteTitle: suite.title,
-              name: test.name,
+              name: "suite test list failed to build",
               status: "skip",
               durationMs: 0,
-              error: `suite setup failed: ${messageOf$1(setupError)}`
+              error: `${messageOf$1(setupError)}
+${stackOf(setupError)}
+(does tests() read ctx.state? setup() runs later)`
             };
-          } else {
+            results.push(result);
+            events.onTestEnd?.(result);
+            continue;
+          }
+          if (!setupError && suite.setup) {
             try {
-              await test.fn(ctx);
-              result = { suite: suite.name, suiteTitle: suite.title, name: test.name, status: "pass", durationMs: performance.now() - started };
+              await suite.setup(ctx);
             } catch (e) {
-              const status = e instanceof SkipError ? "skip" : "fail";
+              setupError = e;
+            }
+          }
+          for (const test of cases) {
+            events.onTestStart?.(suite, test);
+            const started = performance.now();
+            let result;
+            if (setupError) {
               result = {
                 suite: suite.name,
                 suiteTitle: suite.title,
                 name: test.name,
-                status,
-                durationMs: performance.now() - started,
-                error: status === "fail" ? `${messageOf$1(e)}
-${stackOf(e)}` : messageOf$1(e)
+                status: "skip",
+                durationMs: 0,
+                error: `suite setup failed: ${messageOf$1(setupError)}`
               };
+            } else {
+              try {
+                await test.fn(ctx);
+                result = { suite: suite.name, suiteTitle: suite.title, name: test.name, status: "pass", durationMs: performance.now() - started };
+              } catch (e) {
+                const status = e instanceof SkipError ? "skip" : "fail";
+                result = {
+                  suite: suite.name,
+                  suiteTitle: suite.title,
+                  name: test.name,
+                  status,
+                  durationMs: performance.now() - started,
+                  error: status === "fail" ? `${messageOf$1(e)}
+${stackOf(e)}` : messageOf$1(e)
+                };
+              }
+            }
+            results.push(result);
+            events.onTestEnd?.(result);
+          }
+        } finally {
+          if (suite.teardown) {
+            try {
+              await suite.teardown(ctx);
+            } catch (e) {
+              const result = {
+                suite: suite.name,
+                suiteTitle: suite.title,
+                name: "suite teardown",
+                status: "fail",
+                durationMs: 0,
+                error: `${messageOf$1(e)}
+${stackOf(e)}`
+              };
+              results.push(result);
+              events.onTestEnd?.(result);
             }
           }
-          results.push(result);
-          events.onTestEnd?.(result);
         }
       }
       const cleanedUp = await deleteByIds(this.base.tables.TestTable, this.base.fx.ids);
@@ -4008,7 +4191,7 @@ ${stackOf(e)}` : messageOf$1(e)
       }
       const meta = document.createElement("div");
       meta.className = "dvt-meta";
-      meta.textContent = `build ${"2026-11-07T21:07:28.798Z"}
+      meta.textContent = `build ${"2026-12-02T00:46:24.391Z"}
 org ${this.ctxMeta.orgUrl}
 data stem ${this.ctxMeta.dataStem} (auto-swept before each run)`;
       const copyJson = document.createElement("button");
@@ -4101,7 +4284,7 @@ tracked records deleted after run: ${summary.cleanedUp}`;
       const s = this.lastSummary;
       return JSON.stringify(
         {
-          build: "2026-11-07T21:07:28.798Z",
+          build: "2026-12-02T00:46:24.391Z",
           org: this.ctxMeta.orgUrl,
           startedAt: s?.startedAt,
           finishedAt: s?.finishedAt,
@@ -4120,7 +4303,7 @@ tracked records deleted after run: ${summary.cleanedUp}`;
       const lines = [
         "# Browser test results",
         "",
-        `Build: \`${"2026-11-07T21:07:28.798Z"}\``,
+        `Build: \`${"2026-12-02T00:46:24.391Z"}\``,
         `Org: ${this.ctxMeta.orgUrl}`,
         `Run window: ${s.startedAt} → ${s.finishedAt}`,
         ""
@@ -5458,6 +5641,1520 @@ payload: ${JSON.stringify(payload, null, 2)}`);
     }
   };
 
+  const PREFIX_PATTERN = /^[A-Za-z][A-Za-z0-9]{1,7}_$/;
+  const SCHEMA_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
+  const MAX_SCHEMA_NAME_LENGTH = 50;
+  function publisherPrefixOf(name) {
+    const index = name.indexOf("_");
+    if (index <= 0) {
+      return "";
+    }
+    const candidate = name.slice(0, index + 1);
+    return PREFIX_PATTERN.test(candidate) ? candidate : "";
+  }
+  function shortNameOf(logicalName) {
+    return logicalName.slice(publisherPrefixOf(logicalName).length);
+  }
+  function humanize(value) {
+    const words = value.replaceAll("_", " ").replace(/([a-z0-9])([A-Z])/g, "$1 $2").trim();
+    if (words.length === 0) {
+      return value;
+    }
+    return words.split(/\s+/).map((word) => /^[A-Z0-9]{2,}$/.test(word) ? word : word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
+  }
+  function defaultDisplayName(logicalName) {
+    return humanize(shortNameOf(logicalName));
+  }
+  const STRING_FORMATS = {
+    text: "Text",
+    textarea: "TextArea",
+    email: "Email",
+    url: "Url",
+    tickersymbol: "TickerSymbol",
+    phone: "Phone",
+    phoneticguide: "PhoneticGuide",
+    versionnumber: "VersionNumber"
+  };
+  function normalizeStringFormat(format, label) {
+    const canonical = STRING_FORMATS[format.trim().toLowerCase()];
+    if (canonical == null) {
+      throw new Error(
+        `${label} format "${format}" is not valid; use one of ${Object.values(STRING_FORMATS).join(", ")}.`
+      );
+    }
+    return canonical;
+  }
+  const WIRE_TYPES = {
+    string: "StringType",
+    memo: "MemoType",
+    integer: "IntegerType",
+    bigint: "BigIntType",
+    decimal: "DecimalType",
+    money: "MoneyType",
+    boolean: "BooleanType",
+    datetime: "DateTimeType",
+    choice: "PicklistType",
+    multichoice: "MultiSelectPicklistType",
+    lookup: "LookupType",
+    file: "FileType",
+    image: "ImageType"
+  };
+  function expectedAttributeTypeName(type) {
+    return WIRE_TYPES[type];
+  }
+  function validateSchemaName(schemaName, label) {
+    if (!SCHEMA_NAME_PATTERN.test(schemaName)) {
+      throw new Error(
+        `${label} schema name "${schemaName}" is not valid; use letters, digits and underscores, starting with a letter.`
+      );
+    }
+    if (schemaName.length > MAX_SCHEMA_NAME_LENGTH) {
+      throw new Error(
+        `${label} schema name "${schemaName}" is ${schemaName.length} characters; the limit is ${MAX_SCHEMA_NAME_LENGTH}.`
+      );
+    }
+    return schemaName;
+  }
+  function validateMaxLength(value, max, label) {
+    if (!Number.isInteger(value) || value < 1 || value > max) {
+      throw new Error(`${label} maxLength ${value} is invalid; use an integer between 1 and ${max}.`);
+    }
+    return value;
+  }
+  function validatePrecision(value, label) {
+    if (!Number.isInteger(value) || value < 0 || value > 10) {
+      throw new Error(`${label} precision ${value} is invalid; use an integer between 0 and 10.`);
+    }
+    return value;
+  }
+  function validateMaxSizeInKB(value, max, label) {
+    if (!Number.isInteger(value) || value < 1 || value > max) {
+      throw new Error(
+        `${label} maxSizeInKB ${value} is invalid; use an integer between 1 and ${max}.`
+      );
+    }
+    return value;
+  }
+  function validateAutoNumberFormat(format, label) {
+    if (!/\{SEQNUM:(\d+)\}/.test(format)) {
+      throw new Error(`${label} autoNumberFormat "${format}" must include a {SEQNUM:n} placeholder.`);
+    }
+    for (const match of format.matchAll(/\{SEQNUM:(\d+)\}/g)) {
+      if (Number(match[1]) < 1) {
+        throw new Error(`${label} autoNumberFormat has an invalid {SEQNUM:${match[1]}} length.`);
+      }
+    }
+    for (const match of format.matchAll(/\{RANDSTRING:(\d+)\}/g)) {
+      const length = Number(match[1]);
+      if (length < 1 || length > 6) {
+        throw new Error(
+          `${label} autoNumberFormat uses {RANDSTRING:${length}}; the length must be between 1 and 6.`
+        );
+      }
+    }
+    return format;
+  }
+  function choiceOptions(field) {
+    const entries = Object.entries(field.choices ?? {});
+    if (entries.length === 0) {
+      throw new Error(`Choice column "${field.logicalName}" has no options to provision.`);
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const options = entries.map(([key, label]) => {
+      const value = Number(key);
+      if (!Number.isInteger(value) || value < 0 || value > 2147483647) {
+        throw new Error(
+          `Choice column "${field.logicalName}" uses option value "${key}"; values must be integers between 0 and 2147483647.`
+        );
+      }
+      if (seen.has(value)) {
+        throw new Error(`Choice column "${field.logicalName}" reuses option value ${value}.`);
+      }
+      if (String(label).trim().length === 0) {
+        throw new Error(`Choice column "${field.logicalName}" has an empty label for option ${value}.`);
+      }
+      seen.add(value);
+      return { value, label: String(label) };
+    });
+    return options.sort((a, b) => a.value - b.value);
+  }
+  function baseColumn(table, field) {
+    return {
+      key: field.logicalName,
+      logicalName: field.logicalName,
+      schemaName: validateSchemaName(field.schemaName, `Column "${field.logicalName}"`),
+      displayName: field.displayName ?? defaultDisplayName(field.logicalName),
+      description: field.description,
+      requiredLevel: field.getRequired() ? "ApplicationRequired" : "None"
+    };
+  }
+  function resolveColumn(table, field) {
+    const label = `Column "${field.logicalName}"`;
+    switch (field.type) {
+      case "string": {
+        const stringField = field;
+        const format = stringField.autoNumberFormat != null ? "Text" : normalizeStringFormat(stringField.format ?? "Text", label);
+        if (stringField.autoNumberFormat != null && format.toLowerCase() !== "text") {
+          throw new Error(`${label} has autoNumberFormat, so its format must be "Text" (got "${format}").`);
+        }
+        return {
+          column: {
+            ...baseColumn(table, field),
+            type: "string",
+            maxLength: validateMaxLength(stringField.maxLength, 4e3, label),
+            format,
+            autoNumberFormat: stringField.autoNumberFormat == null ? void 0 : validateAutoNumberFormat(stringField.autoNumberFormat, label)
+          }
+        };
+      }
+      case "json": {
+        const maxLength = field.maxLength;
+        return {
+          column: {
+            ...baseColumn(table, field),
+            type: "memo",
+            maxLength: validateMaxLength(maxLength, 1048576, label),
+            format: "TextArea"
+          }
+        };
+      }
+      case "boolean": {
+        const booleanField = field;
+        return {
+          column: {
+            ...baseColumn(table, field),
+            type: "boolean",
+            trueLabel: booleanField.trueLabel,
+            falseLabel: booleanField.falseLabel,
+            defaultValue: field.getDefault() === true
+          }
+        };
+      }
+      case "number": {
+        const numberField = field;
+        if (numberField.minValue != null && numberField.maxValue != null && numberField.minValue > numberField.maxValue) {
+          throw new Error(`${label} has minValue greater than maxValue.`);
+        }
+        const precision = numberField.precision == null ? void 0 : validatePrecision(numberField.precision, label);
+        return {
+          column: {
+            ...baseColumn(table, field),
+            type: numberField.columnType ?? "decimal",
+            minValue: numberField.minValue,
+            maxValue: numberField.maxValue,
+            precision: numberField.columnType === "decimal" ? precision ?? 2 : precision
+          }
+        };
+      }
+      case "dateOnly":
+        return {
+          column: { ...baseColumn(table, field), type: "datetime", format: "DateOnly" }
+        };
+      case "dateTime":
+        return {
+          column: { ...baseColumn(table, field), type: "datetime", format: "DateAndTime" }
+        };
+      case "choice":
+        return {
+          column: { ...baseColumn(table, field), type: "choice", options: choiceOptions(field) }
+        };
+      case "multiChoice":
+        return {
+          column: { ...baseColumn(table, field), type: "multichoice", options: choiceOptions(field) }
+        };
+      case "file": {
+        const fileField = field;
+        return {
+          column: {
+            ...baseColumn(table, field),
+            type: "file",
+            maxSizeInKB: validateMaxSizeInKB(fileField.maxSizeInKB, 10485760, label)
+          }
+        };
+      }
+      case "image": {
+        const imageField = field;
+        return {
+          column: {
+            ...baseColumn(table, field),
+            type: "image",
+            maxSizeInKB: validateMaxSizeInKB(imageField.maxSizeInKB, 30720, label),
+            canStoreFullImage: imageField.canStoreFullImage,
+            isPrimaryImage: imageField.isPrimaryImage
+          }
+        };
+      }
+      case "lookup":
+      case "lookupId": {
+        const target = field.table;
+        const lookup = field;
+        const logicalName = field.logicalName;
+        const relationshipName = lookup.relationshipName?.trim() || `${table.logicalName}_${logicalName}`;
+        const prefix = publisherPrefixOf(logicalName);
+        if (relationshipName.length > 100) {
+          throw new Error(`${label} relationshipName "${relationshipName}" is longer than 100 characters.`);
+        }
+        if (prefix.length > 0 && !relationshipName.toLowerCase().startsWith(prefix.toLowerCase())) {
+          throw new Error(
+            `${label} relationshipName "${relationshipName}" must start with the publisher prefix "${prefix}".`
+          );
+        }
+        return {
+          column: {
+            ...baseColumn(table, field),
+            type: "lookup",
+            targetLogicalName: target.logicalName,
+            /*
+             * Use the target definition's declared primary key. That is correct for
+             * tables whose id attribute is not `<logicalname>id` (e.g. a `person`
+             * table keyed by `contactid`); `targetAttribute` overrides it.
+             */
+            targetAttribute: lookup.targetAttribute?.trim() || target.primaryKey.property.logicalName,
+            relationshipName
+          }
+        };
+      }
+      case "collection":
+      case "collectionIds":
+        return {
+          warning: {
+            item: `${table.logicalName}.${field.logicalName}`,
+            message: `${field.type}() is a many-to-many navigation; many-to-many relationships are not provisioned.`
+          }
+        };
+      case "list":
+        return {
+          warning: {
+            item: `${table.logicalName}.${field.logicalName}`,
+            message: "list() is an app-level value set with no Dataverse column; use choice() or multiChoice() to provision one."
+          }
+        };
+      case "dynamicMultiChoice":
+        return {
+          warning: {
+            item: `${table.logicalName}.${field.logicalName}`,
+            message: "multiChoice() without a choices map uses a global option set; global option sets are not provisioned."
+          }
+        };
+      default:
+        return {
+          warning: {
+            item: `${table.logicalName}.${field.logicalName}`,
+            message: `${field.type}() is not a provisionable column type.`
+          }
+        };
+    }
+  }
+  function resolvePrimaryName(table) {
+    const key = table.primaryName;
+    if (key == null) {
+      return void 0;
+    }
+    const field = table.fields[key];
+    if (field == null) {
+      throw new Error(`Table "${table.logicalName}" declares primaryName "${key}", but no such field exists.`);
+    }
+    if (field.type !== "string") {
+      throw new Error(
+        `Table "${table.logicalName}" primaryName "${key}" must be a string() field (got ${field.type}).`
+      );
+    }
+    const stringField = field;
+    const logicalName = field.logicalName;
+    if (logicalName === table.logicalName) {
+      throw new Error(
+        `Table "${table.logicalName}" cannot use "${logicalName}" as its primary name column; choose a different name.`
+      );
+    }
+    return {
+      key,
+      logicalName,
+      schemaName: validateSchemaName(field.schemaName, `Primary name column "${logicalName}"`),
+      displayName: field.displayName ?? defaultDisplayName(logicalName),
+      description: field.description,
+      maxLength: validateMaxLength(stringField.maxLength, 4e3, `Primary name column "${logicalName}"`),
+      autoNumberFormat: stringField.autoNumberFormat == null ? void 0 : validateAutoNumberFormat(
+        stringField.autoNumberFormat,
+        `Primary name column "${logicalName}"`
+      )
+    };
+  }
+  function resolveTable(table) {
+    const prefix = publisherPrefixOf(table.logicalName);
+    const shortName = table.logicalName.slice(prefix.length);
+    if (shortName.length === 0) {
+      throw new Error(`Table logical name "${table.logicalName}" is only a publisher prefix.`);
+    }
+    const displayName = table.displayName ?? defaultDisplayName(table.logicalName);
+    const resolved = {
+      table,
+      logicalName: table.logicalName,
+      schemaName: table.schemaName ?? (prefix.length > 0 ? `${prefix}${shortName.charAt(0).toUpperCase()}${shortName.slice(1)}` : table.logicalName),
+      entitySetName: table.entitySetName,
+      displayName,
+      displayCollectionName: table.displayCollectionName ?? `${displayName}s`,
+      description: table.description,
+      ownership: table.ownership ?? "UserOwned",
+      primaryName: resolvePrimaryName(table),
+      columns: [],
+      warnings: []
+    };
+    const primaryKeyLogicalName = table.primaryKey.property.logicalName;
+    const seenColumns = /* @__PURE__ */ new Set();
+    const seenSchemaNames = /* @__PURE__ */ new Set();
+    if (resolved.primaryName != null) {
+      seenColumns.add(resolved.primaryName.logicalName);
+      seenSchemaNames.add(resolved.primaryName.schemaName.toLowerCase());
+    }
+    for (const [key, field] of Object.entries(table.fields)) {
+      if (field.type === "primaryKey" || field.getSystem()) {
+        continue;
+      }
+      if (resolved.primaryName != null && key === resolved.primaryName.key) {
+        continue;
+      }
+      if (field.type === "formatted") {
+        continue;
+      }
+      if (field.logicalName === primaryKeyLogicalName) {
+        continue;
+      }
+      if (seenColumns.has(field.logicalName)) {
+        throw new Error(
+          `Table "${table.logicalName}" declares the column "${field.logicalName}" more than once.`
+        );
+      }
+      seenColumns.add(field.logicalName);
+      const result = resolveColumn(resolved, field);
+      if ("warning" in result) {
+        resolved.warnings.push(result.warning);
+      } else {
+        const schemaKey = result.column.schemaName.toLowerCase();
+        if (seenSchemaNames.has(schemaKey)) {
+          throw new Error(
+            `Table "${table.logicalName}" declares the schema name "${result.column.schemaName}" more than once.`
+          );
+        }
+        seenSchemaNames.add(schemaKey);
+        resolved.columns.push(result.column);
+      }
+    }
+    const primaryImages = resolved.columns.filter(
+      (column) => column.type === "image" && column.isPrimaryImage
+    );
+    if (primaryImages.length > 1) {
+      throw new Error(
+        `Table "${table.logicalName}" declares more than one primary image column (${primaryImages.map((column) => column.logicalName).join(", ")}); a table can have only one.`
+      );
+    }
+    return resolved;
+  }
+
+  function localizedLabel(text, languageCode) {
+    return {
+      "@odata.type": "Microsoft.Dynamics.CRM.LocalizedLabel",
+      Label: text,
+      LanguageCode: languageCode
+    };
+  }
+  function label(text, languageCode) {
+    if (text == null || text.trim().length === 0) {
+      return void 0;
+    }
+    return {
+      "@odata.type": "Microsoft.Dynamics.CRM.Label",
+      LocalizedLabels: [localizedLabel(text, languageCode)]
+    };
+  }
+  function requiredLevel(level) {
+    return {
+      Value: level,
+      CanBeChanged: true,
+      ManagedPropertyLogicalName: "canmodifyrequirementlevelsettings"
+    };
+  }
+  function optionSetOptions(column, languageCode) {
+    return (column.options ?? []).map((option) => ({
+      Value: option.value,
+      Label: label(option.label, languageCode)
+    }));
+  }
+  function baseAttribute(column, languageCode) {
+    return {
+      SchemaName: column.schemaName,
+      DisplayName: label(column.displayName, languageCode),
+      Description: label(column.description, languageCode),
+      RequiredLevel: requiredLevel(column.requiredLevel)
+    };
+  }
+  function buildAttributeDefinition(column, languageCode) {
+    const base = baseAttribute(column, languageCode);
+    switch (column.type) {
+      case "string":
+        return {
+          ...base,
+          "@odata.type": "Microsoft.Dynamics.CRM.StringAttributeMetadata",
+          AttributeType: "String",
+          AttributeTypeName: { Value: "StringType" },
+          FormatName: { Value: column.format ?? "Text" },
+          MaxLength: column.maxLength ?? 200,
+          AutoNumberFormat: column.autoNumberFormat
+        };
+      case "memo":
+        return {
+          ...base,
+          "@odata.type": "Microsoft.Dynamics.CRM.MemoAttributeMetadata",
+          AttributeType: "Memo",
+          AttributeTypeName: { Value: "MemoType" },
+          Format: column.format ?? "TextArea",
+          ImeMode: "Disabled",
+          IsLocalizable: false,
+          MaxLength: column.maxLength ?? 2e3
+        };
+      case "integer":
+        return {
+          ...base,
+          "@odata.type": "Microsoft.Dynamics.CRM.IntegerAttributeMetadata",
+          AttributeType: "Integer",
+          AttributeTypeName: { Value: "IntegerType" },
+          Format: "None",
+          MinValue: column.minValue,
+          MaxValue: column.maxValue
+        };
+      case "bigint":
+        return {
+          ...base,
+          "@odata.type": "Microsoft.Dynamics.CRM.BigIntAttributeMetadata",
+          AttributeType: "BigInt",
+          AttributeTypeName: { Value: "BigIntType" },
+          MinValue: column.minValue,
+          MaxValue: column.maxValue
+        };
+      case "decimal":
+        return {
+          ...base,
+          "@odata.type": "Microsoft.Dynamics.CRM.DecimalAttributeMetadata",
+          AttributeType: "Decimal",
+          AttributeTypeName: { Value: "DecimalType" },
+          Precision: column.precision ?? 2,
+          MinValue: column.minValue,
+          MaxValue: column.maxValue
+        };
+      case "money":
+        return {
+          ...base,
+          "@odata.type": "Microsoft.Dynamics.CRM.MoneyAttributeMetadata",
+          AttributeType: "Money",
+          AttributeTypeName: { Value: "MoneyType" },
+          ...column.precision == null ? { PrecisionSource: 2 } : { PrecisionSource: 0, Precision: column.precision },
+          MinValue: column.minValue,
+          MaxValue: column.maxValue
+        };
+      case "boolean":
+        return {
+          ...base,
+          "@odata.type": "Microsoft.Dynamics.CRM.BooleanAttributeMetadata",
+          AttributeType: "Boolean",
+          AttributeTypeName: { Value: "BooleanType" },
+          DefaultValue: column.defaultValue ?? false,
+          OptionSet: {
+            OptionSetType: "Boolean",
+            TrueOption: { Value: 1, Label: label(column.trueLabel ?? "True", languageCode) },
+            FalseOption: { Value: 0, Label: label(column.falseLabel ?? "False", languageCode) }
+          }
+        };
+      case "datetime":
+        return {
+          ...base,
+          "@odata.type": "Microsoft.Dynamics.CRM.DateTimeAttributeMetadata",
+          AttributeType: "DateTime",
+          AttributeTypeName: { Value: "DateTimeType" },
+          Format: column.format ?? "DateAndTime"
+        };
+      case "choice":
+        return {
+          ...base,
+          "@odata.type": "Microsoft.Dynamics.CRM.PicklistAttributeMetadata",
+          AttributeType: "Picklist",
+          AttributeTypeName: { Value: "PicklistType" },
+          OptionSet: {
+            "@odata.type": "Microsoft.Dynamics.CRM.OptionSetMetadata",
+            IsGlobal: false,
+            OptionSetType: "Picklist",
+            Options: optionSetOptions(column, languageCode)
+          }
+        };
+      case "multichoice":
+        return {
+          ...base,
+          "@odata.type": "Microsoft.Dynamics.CRM.MultiSelectPicklistAttributeMetadata",
+          AttributeType: "Virtual",
+          AttributeTypeName: { Value: "MultiSelectPicklistType" },
+          OptionSet: {
+            "@odata.type": "Microsoft.Dynamics.CRM.OptionSetMetadata",
+            IsGlobal: false,
+            OptionSetType: "Picklist",
+            Options: optionSetOptions(column, languageCode)
+          }
+        };
+      case "file":
+        return {
+          ...base,
+          "@odata.type": "Microsoft.Dynamics.CRM.FileAttributeMetadata",
+          AttributeType: "File",
+          AttributeTypeName: { Value: "FileType" },
+          MaxSizeInKB: column.maxSizeInKB ?? 32768
+        };
+      case "image":
+        return {
+          ...base,
+          "@odata.type": "Microsoft.Dynamics.CRM.ImageAttributeMetadata",
+          AttributeType: "Image",
+          AttributeTypeName: { Value: "ImageType" },
+          MaxSizeInKB: column.maxSizeInKB ?? 10240,
+          CanStoreFullImage: column.canStoreFullImage ?? false
+        };
+      case "lookup":
+        throw new Error(
+          `Lookup column "${column.logicalName}" must be created through the relationship API, not the attribute API.`
+        );
+    }
+  }
+  function buildPrimaryNameAttribute(table, languageCode) {
+    const primaryName = table.primaryName;
+    if (primaryName == null) {
+      throw new Error(
+        `Table "${table.logicalName}" needs \`primaryName\` set to the key of its string() name field before it can be created.`
+      );
+    }
+    return {
+      "@odata.type": "Microsoft.Dynamics.CRM.StringAttributeMetadata",
+      AttributeType: "String",
+      AttributeTypeName: { Value: "StringType" },
+      SchemaName: primaryName.schemaName,
+      DisplayName: label(primaryName.displayName, languageCode),
+      Description: label(primaryName.description, languageCode),
+      IsPrimaryName: true,
+      RequiredLevel: requiredLevel("None"),
+      FormatName: { Value: "Text" },
+      MaxLength: primaryName.maxLength,
+      AutoNumberFormat: primaryName.autoNumberFormat
+    };
+  }
+  function buildEntityDefinition(table, languageCode) {
+    if (publisherPrefixOf(table.logicalName).length === 0) {
+      throw new Error(
+        `Table "${table.logicalName}" has no publisher prefix; only custom tables can be created. Use a logical name such as "nnsyc200_project", or add columns to the existing table instead.`
+      );
+    }
+    validateSchemaName(table.schemaName, `Table "${table.logicalName}"`);
+    return {
+      "@odata.type": "Microsoft.Dynamics.CRM.EntityMetadata",
+      SchemaName: table.schemaName,
+      DisplayName: label(table.displayName, languageCode),
+      DisplayCollectionName: label(table.displayCollectionName, languageCode),
+      Description: label(table.description, languageCode),
+      OwnershipType: table.ownership,
+      IsActivity: false,
+      HasActivities: false,
+      HasNotes: false,
+      Attributes: [buildPrimaryNameAttribute(table, languageCode)]
+    };
+  }
+  function buildRelationshipDefinition(table, column, languageCode) {
+    if (column.targetLogicalName == null) {
+      throw new Error(`Lookup column "${column.logicalName}" has no resolved target table.`);
+    }
+    if (column.relationshipName == null || column.relationshipName.length === 0) {
+      throw new Error(`Lookup column "${column.logicalName}" has no resolved relationship name.`);
+    }
+    return {
+      "@odata.type": "Microsoft.Dynamics.CRM.OneToManyRelationshipMetadata",
+      SchemaName: column.relationshipName,
+      ReferencedEntity: column.targetLogicalName,
+      ReferencedAttribute: column.targetAttribute ?? `${column.targetLogicalName}id`,
+      ReferencingEntity: table.logicalName,
+      Lookup: {
+        "@odata.type": "Microsoft.Dynamics.CRM.LookupAttributeMetadata",
+        AttributeType: "Lookup",
+        AttributeTypeName: { Value: "LookupType" },
+        SchemaName: column.schemaName,
+        DisplayName: label(column.displayName, languageCode),
+        Description: label(column.description, languageCode),
+        RequiredLevel: requiredLevel(column.requiredLevel)
+      }
+    };
+  }
+
+  function throwIfAborted(signal) {
+    if (signal?.aborted) {
+      const error = new Error("Provisioning aborted.");
+      error.name = "AbortError";
+      throw error;
+    }
+  }
+
+  function errorMessage(error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  function itemKey(kind, table, column) {
+    return `${kind}:${table}:${column ?? ""}`;
+  }
+  async function applyProvisionPlan(writer, tables, plan, options = {}) {
+    throwIfAborted(options.signal);
+    if (plan.conflicts > 0) {
+      throw new Error(
+        "The provisioning plan has conflicts; nothing was applied. Resolve them and plan again."
+      );
+    }
+    const languageCode = options.languageCode ?? 1033;
+    const resolved = new Map(
+      (Array.isArray(tables) ? tables : [tables]).map((table) => {
+        const resolvedTable = resolveTable(table);
+        return [resolvedTable.logicalName, resolvedTable];
+      })
+    );
+    const creates = new Set(
+      plan.items.filter((planItem) => planItem.action === "create").map((planItem) => itemKey(planItem.kind, planItem.table, planItem.column))
+    );
+    const result = {
+      createdTables: [],
+      createdColumns: [],
+      createdRelationships: [],
+      publishedEntities: [],
+      failures: [],
+      warnings: [...plan.warnings]
+    };
+    const failedTables = /* @__PURE__ */ new Set();
+    const entitiesToPublish = /* @__PURE__ */ new Set();
+    function warn(warning) {
+      result.warnings.push(warning);
+    }
+    for (const [logicalName, table] of resolved) {
+      throwIfAborted(options.signal);
+      if (!creates.has(itemKey("table", logicalName))) {
+        continue;
+      }
+      options.onProgress?.(`Creating table ${logicalName}…`);
+      try {
+        const created = await writer.createEntity(
+          logicalName,
+          buildEntityDefinition(table, languageCode)
+        );
+        result.createdTables.push(logicalName);
+        entitiesToPublish.add(logicalName);
+        if (created != null) {
+          if (created.entitySetName != null && created.entitySetName !== table.entitySetName) {
+            warn({
+              item: `table ${logicalName}`,
+              message: `Dataverse created the entity set "${created.entitySetName}", but the definition declares "${table.entitySetName}". Update entitySetName or every request will miss the table.`
+            });
+          }
+          const primaryKeyLogicalName = table.table.primaryKey.property.logicalName;
+          if (created.primaryIdAttribute != null && created.primaryIdAttribute !== primaryKeyLogicalName) {
+            warn({
+              item: `table ${logicalName}`,
+              message: `Dataverse created the primary key "${created.primaryIdAttribute}", but the definition declares "${primaryKeyLogicalName}".`
+            });
+          }
+        }
+      } catch (error) {
+        failedTables.add(logicalName);
+        result.failures.push({ item: `table ${logicalName}`, message: errorMessage(error) });
+      }
+    }
+    for (const [logicalName, table] of resolved) {
+      if (failedTables.has(logicalName)) {
+        continue;
+      }
+      for (const column of table.columns) {
+        throwIfAborted(options.signal);
+        if (column.type === "lookup" || !creates.has(itemKey("column", logicalName, column.logicalName))) {
+          continue;
+        }
+        options.onProgress?.(`Creating column ${logicalName}.${column.logicalName}…`);
+        try {
+          await writer.createAttribute(logicalName, buildAttributeDefinition(column, languageCode));
+          result.createdColumns.push(`${logicalName}.${column.logicalName}`);
+          entitiesToPublish.add(logicalName);
+        } catch (error) {
+          result.failures.push({
+            item: `column ${logicalName}.${column.logicalName}`,
+            message: errorMessage(error)
+          });
+          continue;
+        }
+        if (column.type === "image" && column.isPrimaryImage) {
+          options.onProgress?.(`Setting ${logicalName}.${column.logicalName} as the primary image…`);
+          try {
+            await writer.updateAttribute(logicalName, column.logicalName, {
+              "@odata.type": "Microsoft.Dynamics.CRM.ImageAttributeMetadata",
+              IsPrimaryImage: true
+            });
+          } catch (error) {
+            result.failures.push({
+              item: `primary image ${logicalName}.${column.logicalName}`,
+              message: errorMessage(error)
+            });
+          }
+        }
+      }
+    }
+    for (const [logicalName, table] of resolved) {
+      if (failedTables.has(logicalName)) {
+        continue;
+      }
+      for (const column of table.columns) {
+        throwIfAborted(options.signal);
+        if (column.type !== "lookup" || !creates.has(itemKey("lookup", logicalName, column.logicalName))) {
+          continue;
+        }
+        options.onProgress?.(
+          `Creating lookup ${logicalName}.${column.logicalName} → ${column.targetLogicalName}…`
+        );
+        try {
+          await writer.createRelationship(buildRelationshipDefinition(table, column, languageCode));
+          result.createdRelationships.push(`${logicalName}.${column.logicalName}`);
+          entitiesToPublish.add(logicalName);
+        } catch (error) {
+          result.failures.push({
+            item: `lookup ${logicalName}.${column.logicalName}`,
+            message: errorMessage(error)
+          });
+        }
+      }
+    }
+    if (options.publish !== false && entitiesToPublish.size > 0) {
+      throwIfAborted(options.signal);
+      options.onProgress?.(`Publishing ${entitiesToPublish.size} table(s)…`);
+      try {
+        await writer.publishEntities([...entitiesToPublish]);
+        result.publishedEntities.push(...entitiesToPublish);
+      } catch (error) {
+        result.failures.push({ item: "publish", message: errorMessage(error) });
+      }
+    }
+    return result;
+  }
+
+  const DEFAULT_TIMEOUT_MS = 6e4;
+  const DEFAULT_PUBLISH_TIMEOUT_MS = 18e4;
+  const DEFAULT_READ_RETRIES = 3;
+  const RETRY_BASE_DELAY_MS = 300;
+  function escapeODataString(value) {
+    return value.replaceAll("'", "''");
+  }
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  function retryAfterMs(error) {
+    if (!(error instanceof DataverseHttpError)) {
+      return void 0;
+    }
+    const header = error.response?.headers.get("Retry-After");
+    if (header == null) {
+      return void 0;
+    }
+    const seconds = Number(header);
+    if (!Number.isNaN(seconds)) {
+      return Math.max(0, seconds * 1e3);
+    }
+    const date = new Date(header).getTime();
+    return Number.isNaN(date) ? void 0 : Math.max(0, date - Date.now());
+  }
+  function isRetryableRead(error) {
+    if (error instanceof DataverseHttpError) {
+      return error.status === 429 || error.status >= 500;
+    }
+    return error instanceof TypeError || error?.name === "AbortError";
+  }
+  function combineSignals(signals) {
+    const active = signals.filter((signal) => signal != null);
+    if (active.length === 0) {
+      return void 0;
+    }
+    if (active.length === 1) {
+      return active[0];
+    }
+    const anySignal = AbortSignal.any;
+    if (typeof anySignal === "function") {
+      return anySignal(active);
+    }
+    const controller = new AbortController();
+    for (const signal of active) {
+      if (signal.aborted) {
+        controller.abort(signal.reason);
+        break;
+      }
+      signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true });
+    }
+    return controller.signal;
+  }
+  class DataverseProvisionClient {
+    client;
+    #solution;
+    #signal;
+    #timeoutMs;
+    #publishTimeoutMs;
+    #readRetries;
+    constructor(client, options = {}) {
+      this.client = client;
+      this.#solution = options.solution?.trim() || void 0;
+      this.#signal = options.signal;
+      this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+      this.#publishTimeoutMs = options.publishTimeoutMs ?? DEFAULT_PUBLISH_TIMEOUT_MS;
+      this.#readRetries = options.readRetries ?? DEFAULT_READ_RETRIES;
+    }
+    get #headers() {
+      return this.#solution == null ? void 0 : { "MSCRM.SolutionUniqueName": this.#solution };
+    }
+    /** Table metadata plus its attributes, or `undefined` when the table does not exist. */
+    async getEntity(logicalName) {
+      throwIfAborted(this.#signal);
+      let response;
+      try {
+        response = await this.#readEntity(logicalName, true);
+      } catch (error) {
+        if (error instanceof DataverseHttpError && error.status === 400) {
+          response = await this.#readEntity(logicalName, false);
+        } else if (error instanceof DataverseHttpError && error.status === 404) {
+          return void 0;
+        } else {
+          throw error;
+        }
+      }
+      const attributes = /* @__PURE__ */ new Map();
+      for (const attribute of response.Attributes ?? []) {
+        if (typeof attribute.LogicalName !== "string") {
+          continue;
+        }
+        attributes.set(attribute.LogicalName.toLowerCase(), {
+          logicalName: attribute.LogicalName,
+          attributeTypeName: attribute.AttributeTypeName?.Value,
+          attributeType: attribute.AttributeType
+        });
+      }
+      return {
+        logicalName,
+        entitySetName: response.EntitySetName,
+        primaryIdAttribute: response.PrimaryIdAttribute,
+        primaryNameAttribute: response.PrimaryNameAttribute,
+        primaryImageAttribute: response.PrimaryImageAttribute,
+        attributes
+      };
+    }
+    /** Idempotent metadata read: retries 429/5xx/network failures. */
+    async #readEntity(logicalName, includeTypeName) {
+      const attributeSelect = includeTypeName ? "LogicalName,AttributeType,AttributeTypeName" : "LogicalName,AttributeType";
+      const resource = `EntityDefinitions(LogicalName='${escapeODataString(logicalName)}')?$select=LogicalName,EntitySetName,PrimaryIdAttribute,PrimaryNameAttribute,PrimaryImageAttribute&$expand=Attributes($select=${attributeSelect})`;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await this.#request(resource, {}, this.#timeoutMs);
+        } catch (error) {
+          if (this.#signal?.aborted || !isRetryableRead(error) || attempt >= this.#readRetries) {
+            throw error;
+          }
+          await sleep(retryAfterMs(error) ?? RETRY_BASE_DELAY_MS * 2 ** attempt);
+        }
+      }
+    }
+    /** One request under the caller's signal plus an internal timeout. */
+    async #request(resource, init, timeoutMs) {
+      throwIfAborted(this.#signal);
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+      try {
+        return await this.client.fetch(resource, {
+          ...init,
+          signal: combineSignals([this.#signal, controller.signal])
+        });
+      } catch (error) {
+        if (timedOut) {
+          throw new Error(
+            `Request timed out after ${Math.round(timeoutMs / 1e3)}s (${resource.split("?")[0]}).`
+          );
+        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    async createEntity(logicalName, definition) {
+      const body = await this.#request(
+        "EntityDefinitions",
+        {
+          method: "POST",
+          body: JSON.stringify(definition),
+          headers: { Prefer: "return=representation", ...this.#headers }
+        },
+        this.#timeoutMs
+      );
+      const created = body != null && typeof body === "object" ? body : void 0;
+      if (created?.EntitySetName != null) {
+        return {
+          entitySetName: created.EntitySetName,
+          primaryIdAttribute: created.PrimaryIdAttribute,
+          primaryNameAttribute: created.PrimaryNameAttribute
+        };
+      }
+      try {
+        const entity = await this.getEntity(logicalName);
+        return entity == null ? void 0 : {
+          entitySetName: entity.entitySetName,
+          primaryIdAttribute: entity.primaryIdAttribute,
+          primaryNameAttribute: entity.primaryNameAttribute
+        };
+      } catch {
+        return void 0;
+      }
+    }
+    async createAttribute(entityLogicalName, definition) {
+      await this.#request(
+        `EntityDefinitions(LogicalName='${escapeODataString(entityLogicalName)}')/Attributes`,
+        {
+          method: "POST",
+          body: JSON.stringify(definition),
+          headers: this.#headers
+        },
+        this.#timeoutMs
+      );
+    }
+    async updateAttribute(entityLogicalName, attributeLogicalName, definition) {
+      await this.#request(
+        `EntityDefinitions(LogicalName='${escapeODataString(entityLogicalName)}')/Attributes(LogicalName='${escapeODataString(attributeLogicalName)}')`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(definition),
+          headers: this.#headers
+        },
+        this.#timeoutMs
+      );
+    }
+    async createRelationship(definition) {
+      await this.#request(
+        "RelationshipDefinitions",
+        {
+          method: "POST",
+          body: JSON.stringify(definition),
+          headers: this.#headers
+        },
+        this.#timeoutMs
+      );
+    }
+    async publishEntities(logicalNames) {
+      const entities = [...new Set(logicalNames.filter((name) => name.length > 0))];
+      if (entities.length === 0) {
+        return;
+      }
+      const parameterXml = "<importexportxml><entities>" + entities.map((name) => `<entity>${name}</entity>`).join("") + "</entities></importexportxml>";
+      await this.#request(
+        "PublishXml",
+        {
+          method: "POST",
+          body: JSON.stringify({ ParameterXml: parameterXml }),
+          headers: this.#headers
+        },
+        this.#publishTimeoutMs
+      );
+    }
+  }
+
+  const ATTRIBUTE_TYPES = {
+    string: "String",
+    memo: "Memo",
+    integer: "Integer",
+    bigint: "BigInt",
+    decimal: "Decimal",
+    money: "Money",
+    boolean: "Boolean",
+    datetime: "DateTime",
+    choice: "Picklist",
+    multichoice: "Virtual",
+    lookup: "Lookup",
+    file: "File",
+    image: "Image"
+  };
+  function existingTypeName(attribute) {
+    return attribute.attributeTypeName ?? attribute.attributeType;
+  }
+  function typeMatches(attribute, type) {
+    const actual = existingTypeName(attribute);
+    if (actual == null) {
+      return true;
+    }
+    return actual === expectedAttributeTypeName(type) || actual === ATTRIBUTE_TYPES[type];
+  }
+  function item(kind, action, table, schemaName, label, reason, column) {
+    return { kind, action, table, column, schemaName, label, reason };
+  }
+  function primaryNameItem(table) {
+    const primaryName = table.primaryName;
+    if (primaryName == null) {
+      return void 0;
+    }
+    return item(
+      "column",
+      "create",
+      table.logicalName,
+      primaryName.schemaName,
+      primaryName.displayName,
+      "primary name column, created with the table",
+      primaryName.logicalName
+    );
+  }
+  async function buildProvisionPlan(tables, reader, options = {}) {
+    throwIfAborted(options.signal);
+    const resolvedTables = (Array.isArray(tables) ? tables : [tables]).map(resolveTable);
+    const seen = /* @__PURE__ */ new Set();
+    const schemaNames = /* @__PURE__ */ new Map();
+    const entitySets = /* @__PURE__ */ new Map();
+    for (const table of resolvedTables) {
+      if (seen.has(table.logicalName)) {
+        throw new Error(`Table "${table.logicalName}" was passed to the provisioner more than once.`);
+      }
+      seen.add(table.logicalName);
+      const schemaKey = table.schemaName.toLowerCase();
+      const schemaOwner = schemaNames.get(schemaKey);
+      if (schemaOwner != null) {
+        throw new Error(
+          `Tables "${schemaOwner}" and "${table.logicalName}" both resolve to the schema name "${table.schemaName}".`
+        );
+      }
+      schemaNames.set(schemaKey, table.logicalName);
+      const setKey = table.entitySetName.toLowerCase();
+      const setOwner = entitySets.get(setKey);
+      if (setOwner != null) {
+        throw new Error(
+          `Tables "${setOwner}" and "${table.logicalName}" both declare the entity set name "${table.entitySetName}".`
+        );
+      }
+      entitySets.set(setKey, table.logicalName);
+    }
+    const items = [];
+    const warnings = [];
+    const changedEntities = /* @__PURE__ */ new Set();
+    for (const table of resolvedTables) {
+      throwIfAborted(options.signal);
+      warnings.push(...table.warnings);
+      const existing = await reader.getEntity(table.logicalName);
+      if (existing == null) {
+        items.push(
+          item(
+            "table",
+            "create",
+            table.logicalName,
+            table.schemaName,
+            table.displayName,
+            "table does not exist"
+          )
+        );
+        const createPrimaryName = primaryNameItem(table);
+        if (createPrimaryName == null) {
+          items.push(
+            item(
+              "column",
+              "conflict",
+              table.logicalName,
+              table.schemaName,
+              table.displayName,
+              "set `primaryName` on the table to the key of its string() name field so it can be created"
+            )
+          );
+        } else {
+          items.push(createPrimaryName);
+        }
+        for (const column of table.columns) {
+          items.push(
+            item(
+              column.type === "lookup" ? "lookup" : "column",
+              "create",
+              table.logicalName,
+              column.schemaName,
+              column.displayName,
+              "column does not exist",
+              column.logicalName
+            )
+          );
+        }
+        changedEntities.add(table.logicalName);
+        continue;
+      }
+      const entitySetMismatch = existing.entitySetName != null && existing.entitySetName !== table.entitySetName;
+      if (entitySetMismatch) {
+        items.push(
+          item(
+            "table",
+            "conflict",
+            table.logicalName,
+            table.schemaName,
+            table.displayName,
+            `existing entity set is "${existing.entitySetName}", but this definition declares "${table.entitySetName}" — every request would target the wrong URL`
+          )
+        );
+      } else {
+        items.push(
+          item(
+            "table",
+            "skip",
+            table.logicalName,
+            table.schemaName,
+            table.displayName,
+            "table already exists"
+          )
+        );
+      }
+      const primaryKeyLogicalName = table.table.primaryKey.property.logicalName;
+      if (existing.primaryIdAttribute != null && existing.primaryIdAttribute !== primaryKeyLogicalName) {
+        items.push(
+          item(
+            "column",
+            "conflict",
+            table.logicalName,
+            table.schemaName,
+            primaryKeyLogicalName,
+            `existing primary key is "${existing.primaryIdAttribute}", but this definition declares "${primaryKeyLogicalName}"`,
+            primaryKeyLogicalName
+          )
+        );
+      }
+      const primaryName = table.primaryName;
+      if (primaryName != null) {
+        if (existing.primaryNameAttribute != null && existing.primaryNameAttribute !== primaryName.logicalName) {
+          items.push(
+            item(
+              "column",
+              "conflict",
+              table.logicalName,
+              primaryName.schemaName,
+              primaryName.displayName,
+              `existing primary name column is "${existing.primaryNameAttribute}", but this definition declares "${primaryName.logicalName}"`,
+              primaryName.logicalName
+            )
+          );
+        } else {
+          const existingPrimaryName = existing.attributes.get(primaryName.logicalName);
+          if (existingPrimaryName == null) {
+            items.push(
+              item(
+                "column",
+                "conflict",
+                table.logicalName,
+                primaryName.schemaName,
+                primaryName.displayName,
+                "primary name column is missing and cannot be added to an existing table",
+                primaryName.logicalName
+              )
+            );
+          } else if (!typeMatches(existingPrimaryName, "string")) {
+            items.push(
+              item(
+                "column",
+                "conflict",
+                table.logicalName,
+                primaryName.schemaName,
+                primaryName.displayName,
+                `existing ${existingTypeName(existingPrimaryName) ?? "unknown type"}, expected StringType`,
+                primaryName.logicalName
+              )
+            );
+          } else {
+            items.push(
+              item(
+                "column",
+                "skip",
+                table.logicalName,
+                primaryName.schemaName,
+                primaryName.displayName,
+                "primary name column already exists",
+                primaryName.logicalName
+              )
+            );
+          }
+        }
+      }
+      const declaredPrimaryImage = table.columns.find(
+        (column) => column.type === "image" && column.isPrimaryImage
+      );
+      const primaryImageMismatch = declaredPrimaryImage != null && existing.primaryImageAttribute != null && existing.primaryImageAttribute !== declaredPrimaryImage.logicalName;
+      if (primaryImageMismatch) {
+        items.push(
+          item(
+            "column",
+            "conflict",
+            table.logicalName,
+            declaredPrimaryImage.schemaName,
+            declaredPrimaryImage.displayName,
+            `existing primary image column is "${existing.primaryImageAttribute}", but this definition declares "${declaredPrimaryImage.logicalName}"`,
+            declaredPrimaryImage.logicalName
+          )
+        );
+      }
+      for (const column of table.columns) {
+        if (primaryImageMismatch && column === declaredPrimaryImage) {
+          continue;
+        }
+        const existingAttribute = existing.attributes.get(column.logicalName);
+        const kind = column.type === "lookup" ? "lookup" : "column";
+        if (existingAttribute == null) {
+          items.push(
+            item(
+              kind,
+              "create",
+              table.logicalName,
+              column.schemaName,
+              column.displayName,
+              "column does not exist",
+              column.logicalName
+            )
+          );
+          changedEntities.add(table.logicalName);
+          continue;
+        }
+        if (column.type === "image" && column.isPrimaryImage && existing.primaryImageAttribute == null) {
+          items.push(
+            item(
+              kind,
+              "conflict",
+              table.logicalName,
+              column.schemaName,
+              column.displayName,
+              "image column already exists but is not the primary image; additive provisioning cannot change it",
+              column.logicalName
+            )
+          );
+          continue;
+        }
+        if (!typeMatches(existingAttribute, column.type)) {
+          items.push(
+            item(
+              kind,
+              "conflict",
+              table.logicalName,
+              column.schemaName,
+              column.displayName,
+              `existing ${existingTypeName(existingAttribute) ?? "unknown type"}, expected ${expectedAttributeTypeName(column.type)}`,
+              column.logicalName
+            )
+          );
+        } else {
+          items.push(
+            item(
+              kind,
+              "skip",
+              table.logicalName,
+              column.schemaName,
+              column.displayName,
+              "column already exists",
+              column.logicalName
+            )
+          );
+        }
+      }
+    }
+    let tableCreates = 0;
+    let columnCreates = 0;
+    let lookupCreates = 0;
+    let skips = 0;
+    let conflicts = 0;
+    for (const planItem of items) {
+      if (planItem.action === "skip") {
+        skips++;
+      } else if (planItem.action === "conflict") {
+        conflicts++;
+      } else if (planItem.kind === "table") {
+        tableCreates++;
+      } else if (planItem.kind === "lookup") {
+        lookupCreates++;
+      } else {
+        columnCreates++;
+      }
+    }
+    return {
+      items,
+      tableCreates,
+      columnCreates,
+      lookupCreates,
+      skips,
+      conflicts,
+      changedEntities: [...changedEntities],
+      warnings
+    };
+  }
+
+  async function planProvision(target, tables, options = {}) {
+    const reader = target instanceof DataverseClient ? new DataverseProvisionClient(target, options) : target;
+    return buildProvisionPlan(tables, reader, options);
+  }
+  async function provision(client, tables, options = {}) {
+    const metadata = new DataverseProvisionClient(client, options);
+    const plan = await buildProvisionPlan(tables, metadata, options);
+    if (plan.conflicts > 0) {
+      return { plan };
+    }
+    return { plan, result: await applyProvisionPlan(metadata, tables, plan, options) };
+  }
+  async function publishTables(client, tables, options = {}) {
+    const logicalNames = [
+      ...new Set(
+        (typeof tables === "string" ? [tables] : tables).map((name) => name.trim()).filter((name) => name.length > 0)
+      )
+    ];
+    await new DataverseProvisionClient(client, options).publishEntities(logicalNames);
+    return logicalNames;
+  }
+
+  const RUN_SUFFIX = Date.now().toString(36);
+  const LOGICAL_NAME = `nnsyc200_prov${RUN_SUFFIX}`;
+  const ENTITY_SET_NAME = `${LOGICAL_NAME}s`;
+  const PRIMARY_NAME = `${LOGICAL_NAME}_name`;
+  const LOOKUP_NAME = `${LOGICAL_NAME}_accountid`;
+  const COUNT_NAME = `${LOGICAL_NAME}_count`;
+  function buildTable(client) {
+    const Account = new DataverseTable({
+      client,
+      entitySetName: "accounts",
+      logicalName: "account",
+      fields: {
+        id: primaryKey("accountid"),
+        name: string("name")
+      }
+    });
+    return new DataverseTable({
+      client,
+      entitySetName: ENTITY_SET_NAME,
+      logicalName: LOGICAL_NAME,
+      displayName: `Provision test ${RUN_SUFFIX}`,
+      displayCollectionName: `Provision tests ${RUN_SUFFIX}`,
+      description: "Temporary table created by the browser provision suite",
+      primaryName: "name",
+      fields: {
+        id: primaryKey(`${LOGICAL_NAME}id`),
+        name: string(PRIMARY_NAME, { maxLength: 120, displayName: "Name" }),
+        text: string(`${LOGICAL_NAME}_text`, { maxLength: 400, displayName: "Text" }),
+        count: number(COUNT_NAME, { columnType: "integer", displayName: "Count" }),
+        due: date(`${LOGICAL_NAME}_due`, { displayName: "Due" }),
+        status: choice(`${LOGICAL_NAME}_status`, { 1e8: "Active", 100000001: "Closed" }),
+        account: lookup(LOOKUP_NAME, () => Account, { displayName: "Account" }),
+        document: file(`${LOGICAL_NAME}_document`, { maxSizeInKB: 1024, displayName: "Document" }),
+        photo: image(`${LOGICAL_NAME}_photo`, { maxSizeInKB: 1024, displayName: "Photo" })
+      }
+    });
+  }
+  function requireOptIn(ctx) {
+    if (ctx.cfg.allowProvisioning !== true) {
+      skip(
+        "Opt-in metadata suite. Set window.__DV_TEST_CONFIG__.allowProvisioning = true (or add ?provision=1). It creates and deletes a uniquely named custom table."
+      );
+    }
+  }
+  const provisionSuite = {
+    name: "provision",
+    title: "Metadata provisioning",
+    async setup(ctx) {
+      requireOptIn(ctx);
+      ctx.state.table = buildTable(ctx.client);
+      ctx.state.logicalName = LOGICAL_NAME;
+      ctx.state.entitySetName = ENTITY_SET_NAME;
+    },
+    tests: () => [
+      {
+        name: "plan reports the new table, its columns and the lookup as creates",
+        fn: async (ctx) => {
+          const plan = await planProvision(ctx.client, ctx.state.table);
+          assertEquals(plan.conflicts, 0, "conflicts");
+          assertEquals(plan.tableCreates, 1, "table creates");
+          assertEquals(plan.lookupCreates, 1, "lookup creates");
+          assertEquals(plan.columnCreates, 7, "column creates");
+          assertEquals(plan.warnings, [], "warnings");
+        }
+      },
+      {
+        name: "provision creates the table, columns, lookup and publishes",
+        fn: async (ctx) => {
+          const run = await provision(ctx.client, ctx.state.table);
+          assert(run.result, `nothing applied — the plan reported ${run.plan.conflicts} conflict(s)`);
+          assertEquals(run.result.failures, [], "failures");
+          assertEquals(run.result.createdTables, [LOGICAL_NAME], "created tables");
+          assertEquals(run.result.createdColumns.length, 6, "created columns");
+          assertEquals(
+            run.result.createdRelationships,
+            [`${LOGICAL_NAME}.${LOOKUP_NAME}`],
+            "created relationships"
+          );
+          assert(run.result.publishedEntities.includes(LOGICAL_NAME), "table was not published");
+          assertEquals(run.result.warnings, [], "warnings");
+        }
+      },
+      {
+        name: "Dataverse derived the declared entity set and primary key",
+        fn: async (ctx) => {
+          const entity = await new DataverseProvisionClient(ctx.client).getEntity(LOGICAL_NAME);
+          assert(entity, "created table metadata is not readable");
+          assertEquals(entity.entitySetName, ENTITY_SET_NAME, "entity set name");
+          assertEquals(entity.primaryIdAttribute, `${LOGICAL_NAME}id`, "primary id attribute");
+          assertEquals(entity.primaryNameAttribute, PRIMARY_NAME, "primary name attribute");
+        }
+      },
+      {
+        name: "a second plan is idempotent",
+        fn: async (ctx) => {
+          const plan = await planProvision(ctx.client, ctx.state.table);
+          assertEquals(plan.conflicts, 0, "conflicts");
+          assertEquals(plan.tableCreates + plan.columnCreates + plan.lookupCreates, 0, "creates");
+          assert(plan.skips > 0, "expected skip items");
+        }
+      },
+      {
+        name: "a retyped column is reported as a conflict",
+        fn: async (ctx) => {
+          const table = ctx.state.table;
+          const retyped = new DataverseTable({
+            client: ctx.client,
+            entitySetName: ENTITY_SET_NAME,
+            logicalName: LOGICAL_NAME,
+            primaryName: "name",
+            fields: {
+              ...table.fields,
+              count: string(COUNT_NAME)
+            }
+          });
+          const plan = await planProvision(ctx.client, retyped);
+          const conflict = plan.items.find(
+            (item) => item.column === COUNT_NAME && item.action === "conflict"
+          );
+          assert(
+            conflict,
+            `expected a conflict for ${COUNT_NAME}: ${JSON.stringify(plan.items.filter((i) => i.action === "conflict"))}`
+          );
+          assert(plan.conflicts > 0, "expected conflicts > 0");
+        }
+      },
+      {
+        name: "publishTables re-publishes the created table",
+        fn: async (ctx) => {
+          const published = await publishTables(ctx.client, [LOGICAL_NAME]);
+          assertEquals(published, [LOGICAL_NAME], "published names");
+        }
+      }
+    ],
+    async teardown(ctx) {
+      const logicalName = ctx.state.logicalName;
+      if (!logicalName) return;
+      try {
+        await ctx.client.fetch(`EntityDefinitions(LogicalName='${logicalName}')`, { method: "DELETE" });
+      } catch {
+      }
+      try {
+        await publishTables(ctx.client, [logicalName]);
+      } catch {
+      }
+    }
+  };
+
   const suites = [
     generalSuite,
     crudSuite,
@@ -5468,7 +7165,8 @@ payload: ${JSON.stringify(payload, null, 2)}`);
     functionsSuite,
     bulkSuite,
     errorsSuite,
-    diagnosticsSuite
+    diagnosticsSuite,
+    provisionSuite
   ];
 
   async function boot() {

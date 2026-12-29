@@ -20,7 +20,7 @@ npm run build        # all packages
 npm test             # all workspaces
 npm run typecheck
 npm run test:types   # type-level expectTypeOf tests
-npm run release:check # full gate: tests, types, build, dry-run packing
+npm run release:check # full gate: typecheck, tests, type tests, build, dry-run packing
 ```
 
 See [RELEASING.md](./RELEASING.md) for versioning, npm publishing, and the

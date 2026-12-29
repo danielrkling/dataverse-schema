@@ -201,7 +201,7 @@ export type ReferenceWriteShape = "derivedId" | "typed";
 export type ReferenceFieldOptions<T> = FieldOptions<T> & {
     /**
      * Write body shape: `"derivedId"` (default) — `<Name>Id: id | { results }`;
-     * `"typed"` — `<Name>Id: { __metadata: { type }, Id|LookupId }`.
+     * `"typed"` — `<Name>Id: { __metadata: { type }, id }`.
      */
     writeShape?: ReferenceWriteShape;
 };

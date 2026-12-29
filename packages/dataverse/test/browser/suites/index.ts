@@ -9,6 +9,7 @@ import { functionsSuite } from "./functions-actions"
 import { bulkSuite } from "./bulk"
 import { errorsSuite } from "./errors"
 import { diagnosticsSuite } from "./diagnostics"
+import { provisionSuite } from "./provision"
 
 export const suites: Suite[] = [
   generalSuite,
@@ -21,4 +22,5 @@ export const suites: Suite[] = [
   bulkSuite,
   errorsSuite,
   diagnosticsSuite,
+  provisionSuite,
 ]

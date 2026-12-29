@@ -1,6 +1,6 @@
 # Dataverse Web API TypeScript Library
 
-A strongly-typed TypeScript library for working with the Microsoft Dataverse Web API. Provides schema definitions, type inference, query builders (OData + FetchXML), validation (via [valibot](https://valibot.dev/)), and CRUD operations.
+A strongly-typed TypeScript library for working with the Microsoft Dataverse Web API. Provides schema definitions, type inference, query builders (OData + FetchXML), validation (Standard Schema V1 — works with [valibot](https://valibot.dev/), Zod, ArkType, etc.), and CRUD operations.
 
 The offline engine and the TanStack DB adapters ship as optional subpath entries — `dataverse-schema/sync` and `dataverse-schema/sync/tanstack` — so the root entry stays free of IndexedDB and `@tanstack/db` code.
 
@@ -57,7 +57,7 @@ const Address = new DataverseTable({
   },
 });
 type AddressType = Infer<typeof Address>;
-// { id: GUID; street: string; zip: number }
+// { id: GUID; street: string; zip: number | null }
 
 const Person = new DataverseTable({
   client,
@@ -80,9 +80,9 @@ type PersonType = Infer<typeof Person>;
 // {
 //   pk: GUID;
 //   name: string;
-//   age: number;
+//   age: number | null;
 //   active: boolean;
-//   dob: Date;
+//   dob: Date | null;
 //   gender: "M" | "F" | null;
 //   primaryAddressId: GUID | null;
 //   primaryAddress: AddressType | null;
@@ -148,8 +148,9 @@ const client = new DataverseClient({
 ## CRUD Operations
 
 ```typescript
-// Insert (returns the new record GUID)
-const newId = await Person.createRecord({ name: "Jane", age: 30 });
+// Insert (returns the created record, including its generated primary key)
+const created = await Person.createRecord({ name: "Jane", age: 30 });
+const newId = created.pk;
 
 // Read (single) — returns null when the record does not exist
 const person = await Person.getRecord(newId);
@@ -193,7 +194,7 @@ and lookup-ID columns. Lookups nest recursively; the lookup-ID column of an expa
 dropped from `$select` and recovered from the expanded record. Writes (`createRecord`,
 `updateRecord`, `upsertRecord`) return flat representations.
 
-Two Web API limits mean some shapes cannot be expanded. Rather than silently dropping data, the
+Three Web API limits mean some shapes cannot be expanded. Rather than silently dropping data, the
 query builder **throws**:
 
 | Shape | Why | Fix |
@@ -208,8 +209,10 @@ relationships, whose two sides carry different logical names and can't be told a
 alone — those are always rejected together.
 
 ```typescript
-// ✅ value-only read — no navigation properties, nothing to expand
-const people = await Person.getRecords({ filter: "age gt 20" });
+// ✅ value-only read — narrow to value fields, so there are no navigation properties to expand
+const people = await Person
+  .pickProperties("pk", "name", "age")
+  .getRecords({ filter: "age gt 20" });
 
 // ✅ plain lookups: expand and nest freely
 const orders = await Customer.getRecords();     // expands each lookup on Customer
@@ -219,7 +222,7 @@ await Account.getRecord(id);
 
 // ✅ read one side: narrow the tables on BOTH ends of the relationship
 const AccountLeaf = Account.omitProperties("contacts");            // related side: stops the walk
-const Accounts = Account.appendProperties({
+const Accounts = AccountLeaf.appendProperties({
   parent: lookup("parentaccountid", () => AccountLeaf),            // drop `contacts`, keep `parent`
 });
 const a = await Accounts.getRecord(id);                            // expands parentaccountid only
@@ -262,8 +265,8 @@ import { and, or, not, eq, gt, contains, orderby, select, expand, keys } from "d
 
 const results = await Person.getRecords({
   filter: and(
-    eq(Person.fields.gender.fromDataverseName, "M"),
-    gt(Person.fields.age.fromDataverseName, 21)
+    eq(Person.fields.gender, "M"),
+    gt(Person.fields.age, 21)
   ),
   orderby: { name: "asc" },
   top: 100,
@@ -274,13 +277,16 @@ const person = await Person.getRecord(
   keys({ [Person.fields.name.fromDataverseName]: "John Doe" })
 );
 
-// Query string building
-const query = select("fullname", "age") + "&" + orderby({ fullname: "asc" });
-const records = await Person.getRecords({ filter: "age gt 20", top: 10 });
+// Query string fragments — select/orderby do not add the `$select=`/`$orderby=` keys
+const query = `$select=${select("fullname", "age")}&$orderby=${orderby({ fullname: "asc" })}`;
+const records = await Person.getRecords({ filter: "age gt 20", orderby: { name: "asc" }, top: 10 });
 ```
 
 All filter operators:
-`eq`, `ne`, `gt`, `ge`, `lt`, `le`, `contains`, `startsWith`, `endsWith`, `isNull`, `isNotNull`, `compare`, `isActive`, `isInactive`
+`eq`, `ne`, `gt`, `ge`, `lt`, `le`, `contains`, `startsWith`, `endsWith`, `isNull`, `isNotNull`, `isActive`, `isInactive`
+
+Field-to-field comparisons use those same operators by passing another field/ref as the value
+(e.g. `eq(f.modifiedon, f.createdon)`).
 
 Logical: `and`, `or`, `not`
 
@@ -293,7 +299,7 @@ Lambda: `any`, `all`
 > OData spec, where `all()` over an empty collection is true). If you want "no related rows" to
 > match, filter with `not(any(...))` instead.
 
-CRM Query Functions: `Above`, `Below`, `Between`, `In`, `Today`, `Yesterday`, `Tomorrow`, `Last7Days`, `Next7Days`, `ThisMonth`, `LastMonth`, `NextMonth`, `ThisWeek`, `LastWeek`, `NextWeek`, `ThisYear`, `LastYear`, `NextYear`, `On`, `OnOrAfter`, `OnOrBefore`, `LastXDays`, `NextXDays`, `LastXHours`, `OlderThanXDays`, `OlderThanXHours`, `OlderThanXMinutes`, `OlderThanXMonths`, `OlderThanXWeeks`, `OlderThanXYears`, and many more.
+CRM Query Functions: `Above`, `AboveOrEqual`, `Under`, `UnderOrEqual`, `Between`, `In`, `Today`, `Yesterday`, `Tomorrow`, `Last7Days`, `Next7Days`, `ThisMonth`, `LastMonth`, `NextMonth`, `ThisWeek`, `LastWeek`, `NextWeek`, `ThisYear`, `LastYear`, `NextYear`, `On`, `OnOrAfter`, `OnOrBefore`, `LastXDays`, `NextXDays`, `LastXHours`, `OlderThanXDays`, `OlderThanXHours`, `OlderThanXMinutes`, `OlderThanXMonths`, `OlderThanXWeeks`, `OlderThanXYears`, and many more.
 
 ### Option 2: Fluent ODataQuery Builder (type-safe)
 
@@ -326,13 +332,13 @@ const results = await fetchOdata(Person)
   .orderby((r) => r.totalAge, "desc")
   .top(10)
   .execute();
-// results: Array<{ city: string | null; totalAge: number; avgAge: number }>
+// results: Array<{ city: string; totalAge: number; avgAge: number }> (groupby preserves the field's value type)
 ```
 
 ### Option 3: FetchXML Builder
 
 ```typescript
-import { fetchXml, and, or, eq, gt, compare } from "dataverse-schema";
+import { fetchXml, and, or, eq, gt } from "dataverse-schema";
 
 // Basic query with typed filter functions
 const results = await fetchXml(Person)
@@ -358,7 +364,10 @@ const results2 = await fetchXml(Person)
   .execute({ useRawOrderBy: true, aggregateLimit: 50000 });
 ```
 
-Joins are supported through `.join(linkType, tableOrIntersect, subquery)` where `linkType` is one of `"inner"`, `"outer"`, `"any"`, `"not any"`, `"all"`, `"not all"`, `"exists"`, `"in"`, or `"matchfirstrowusingcrossapply"`.
+Joins are supported through `.join(linkType, table, from, to, subquery)` for tables or
+`.join(linkType, intersectTable, subquery)` for `DataverseIntersectTable`s, where `linkType` is
+one of `"inner"`, `"outer"`, `"any"`, `"not any"`, `"all"`, `"not all"`, `"exists"`, `"in"`, or
+`"matchfirstrowusingcrossapply"`.
 
 **Result types for joins:** fields selected through a join are merged into the result type. `inner` joins produce required fields (a matching row always exists); `outer` joins make the joined fields optional (`T | undefined`) — when the join matches no row, the alias columns are absent. Filter-only link types (`any`, `exists`, …) contribute no result fields — the callback has `.filter()` only.
 
@@ -378,16 +387,16 @@ contains(field, value)   // string contains
 startsWith(field, value) // string starts with
 endsWith(field, value)   // string ends with
 
-// Field-to-field comparison
-compare(field, operator, otherField)
+// Field-to-field comparison: pass another field/ref as the value
+eq(f.field1, f.field2)
 
 // All produce FilterExpr objects that serialize to FetchXML via the builder:
 // eq(f.statuscode, 1) → '<condition attribute="statuscode" operator="eq" value="1" />'
-// compare(f.field1, "eq", f.field2) → '<condition attribute="field1" operator="eq" valueof="field2" />'
+// eq(f.field1, f.field2) → '<condition attribute="field1" operator="eq" valueof="field2" />'
 
-// Logical combinations (accept FilterExpr or raw strings)
-and(eq(statuscode, 0), eq(statuscode, 1))
-or(eq(statuscode, 0), eq(statuscode, 1))
+// Logical combinations (accept FilterExpr or raw strings); f is the field proxy
+and(eq(f.statuscode, 0), ne(f.statuscode, 1))
+or(eq(f.statuscode, 0), eq(f.statuscode, 1))
 ```
 
 ### FetchXML Raw Strings
@@ -416,7 +425,7 @@ For operators not covered by the typed functions (e.g. `between`, `in`, `eq-user
 
 ### FetchXML Auto-Selection
 
-When `select()` is not called, the builder automatically includes every value-kind field (`string`, `number`, `boolean`, date/datetime, choice/list/multiChoice, json, primary key, file, image) plus lookup ID fields; navigation properties are never expanded automatically. Each result row includes an `ETAG` property (the string key `"$etag"`) for optimistic concurrency:
+When `select()` is not called, the builder automatically includes every value-kind field (`string`, `number`, `boolean`, date/datetime, choice/list/multiChoice, json, formatted, primary key, file, image) plus lookup ID fields; navigation properties are never expanded automatically. Each result row includes an `ETAG` property (the string key `"$etag"`) for optimistic concurrency:
 
 ```typescript
 import { ETAG } from "dataverse-schema";
@@ -429,7 +438,7 @@ Link types `any`, `not any`, `all`, `not all`, `exists`, and `in` only render fi
 
 ```typescript
 fetchXml(Contact).filter((f) => or(
-  eq(f.statecode, "1"),
+  eq(f.statecode, 1),
   `<link-entity name='account' from='primarycontactid' to='contactid' link-type='any'>
     <filter type='and'>
       <condition attribute='name' operator='eq' value='Contoso' />
@@ -447,11 +456,11 @@ import * as v from "valibot";
 import { string, DataverseTable, standardSafeParse, ValidationSchema } from "dataverse-schema";
 
 const nameField = string("fullname", {
-  schema: v.pipe(v.nullable(v.string()), v.maxLength(100)),
+  schema: v.pipe(v.string(), v.maxLength(100)),
 });
 
 // Access the compiled schema
-const schema: ValidationSchema<string | null> = nameField.schema;
+const schema: ValidationSchema<string> = nameField.schema;
 
 // Validate with the built-in Standard Schema helpers (works with any provider)
 const result = await standardSafeParse(nameField.schema, "");
@@ -466,25 +475,27 @@ const Person = new DataverseTable({
 });
 
 // Access the compiled table schema
-const tableSchema = Person.getSchema();
+const tableSchema = Person.schema;
 ```
 
-Use `standardParse` / `standardSafeParse` (from `dataverse-schema`) against `field.schema` or `table.getSchema()` to validate values. Validation errors surface as Standard Schema issues. `{ required: true }` composes in a `required` check that rejects `null`/`undefined`/empty strings.
+Use `standardParse` / `standardSafeParse` (from `dataverse-schema`) against `field.schema` or `table.schema` to validate values. `standardSafeParse` returns `{ success: false, issues }`; `standardParse` throws an `Error` with the formatted issues. `{ required: true }` composes in a `required` check that rejects `null`/`undefined`/empty strings.
 
 The enum-like factories validate membership out of the box: `list()` rejects values outside its array, `choice()` rejects labels outside their option map, and `multiChoice()` rejects arrays containing values outside its `choices`.
 
 ## Batching
 
 ```typescript
+// batch()/changeset() collect client.fetch() calls; use client methods directly.
+// Table CRUD methods transform the server response, which is absent inside a batch.
 await client.batch(async () => {
-  await Person.upsertRecord(undefined, { name: "Alice", age: 30 });
-  await Person.upsertRecord(undefined, { name: "Bob", age: 25 });
+  await client.postRecord("people", { fullname: "Alice", person_age: 30 });
+  await client.postRecord("people", { fullname: "Bob", person_age: 25 });
 });
 
 // Transactional changeset
 await client.changeset(async () => {
-  await Person.createRecord({ name: "Charlie" });
-  await Address.createRecord({ street: "123 Main" });
+  await client.postRecord("people", { fullname: "Charlie" });
+  await client.postRecord("addresses", { street_Address: "123 Main" });
 });
 ```
 
@@ -531,10 +542,10 @@ All factories accept an optional trailing `options` object (`{ default?, require
 
 Kind-specific options are accepted where they make sense: `string({ maxLength, format, autoNumberFormat })`, `number({ columnType, minValue, maxValue, precision })`, `boolean({ trueLabel, falseLabel })`, `json({ maxLength })`, `file({ maxSizeInKB })` (default 32768, API maximum 10485760) and `image({ maxSizeInKB, canStoreFullImage, primary })` (default 10240, API maximum 30720). The same values drive `dataverse-schema/provision`.
 
-Allowed values are exposed at runtime as frozen arrays: `list().list`, `choice().choices`, and `multiChoice().choices`.
+Allowed values are exposed at runtime as frozen collections: `list().list`, `choice().labels`, and `multiChoice().labels` are frozen arrays; `choice().choices` and `multiChoice().choices` are frozen numeric-option→label maps.
 
 **Null & empty reads:** the nullability model is explicit per field kind:
-- *Nullable fields* (`number`, `datetime`, `date`, `choice`, `lookupId`) read `T | null` — a wire `null` stays `null`; the new-record default is `null`. A `{ default: X }` option only affects locally-created records.
+- *Nullable fields* (`number`, `datetime`, `date`, `choice`, `list`, `formatted`, `lookupId`, `lookup`, `image`, `file`) read `T | null` — a wire `null` stays `null`; the new-record default is `null`. A `{ default: X }` option supplies `getDefault()` (used for local records and as the read fallback for non-nullable fields; nullable fields still read `null` on a wire `null`).
 - *Non-null by wire semantics*: `string()` (empty string ≡ `null` on the wire → reads `""`), `boolean()` (Dataverse never sends `null` → reads `false`), `multiChoice()` (`null` ≡ "nothing selected" → reads `[]`), `primaryKey()`.
 - *System fields* (`{ system: true }`): server-managed columns Dataverse always populates (`createdon`, `statecode`, …). They imply `readonly`, read non-null (`Date`, not `Date | null`), and a wire `null` **fails fast** with an error. Sugar factories exist for the fixed-name ones: `createdOn()`, `modifiedOn()`, `versionNumber()`, `stateCode()`, `createdBy()`.
 - `{ required: true }` is validation-only: it rejects `null`/`undefined`/empty strings through `table.schema`, but does not change read types or transforms.
@@ -558,7 +569,8 @@ File and image columns are *server-managed* rather than read-only: their column 
 
 ```typescript
 // Upload on create/update
-const id = await Person.createRecord({ name: "Jane", doc: { name: "report.pdf", data: pdfBlob } });
+const created = await Person.createRecord({ name: "Jane", doc: { name: "report.pdf", data: pdfBlob } });
+const id = created.pk;
 await Person.updateRecord(id, { pic: { data: imageBlob } });
 
 // Upload through the property-level API
@@ -595,10 +607,11 @@ const choices = await RetrieveChoices(client, "gender");
 `dataverse-schema/provision` creates the tables, columns and lookups described by your
 existing `DataverseTable` definitions. There is no second schema document — the runtime
 definitions are the source of truth. Provisioning is **additive only**: it creates what is
-missing and never updates or deletes an existing component.
+missing and never updates or deletes an existing component (the sole PATCH is the follow-up
+primary-image promotion on an image column created in the same run).
 
 ```typescript
-import { DataverseClient, DataverseTable, choice, lookup, number, primaryKey, string } from "dataverse-schema";
+import { createdOn, DataverseClient, DataverseTable, choice, lookup, number, primaryKey, string } from "dataverse-schema";
 import { formatProvisionPlan, planProvision, provision } from "dataverse-schema/provision";
 
 const client = new DataverseClient({ url: "https://org.crm.dynamics.com", token });
@@ -653,8 +666,10 @@ block `provision()` entirely. Typical conflicts:
   target the wrong URL);
 - a declared primary name column is missing from an existing table (Dataverse cannot add
   one after creation);
-- a table would have to be created without `primaryName`, or with a logical name that has
-  no customization prefix.
+- a table would have to be created without `primaryName`.
+
+A logical name with no customization prefix is rejected when the table payload is built
+during apply and reported as a failure entry, not as a plan conflict.
 
 Skipped silently: `primaryKey`, `system` fields (including `createdOn()` etc.) and
 `formatted`. Reported as warnings: `collection`/`collectionIds` (N:N is out of scope),
@@ -797,7 +812,7 @@ const xmlString = xml`<fetch><entity name="account" /></fetch>`;
 // Base64 image helpers
 const b64 = await toBase64(fileInput.files[0]);
 const url = base64ImageToURL(b64);
-const imgUrl = getImageUrl("contact", "contactid", "some-guid");
+const imgUrl = getImageUrl("contact", "entityimage", "some-guid");
 
 // Date utilities
 const date = parseDateOnly("2024-01-15");

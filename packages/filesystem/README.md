@@ -7,13 +7,13 @@ A strongly-typed TypeScript library that uses the **File System Access API** as 
 - **Single-file tables** — all records live in one JSON array file inside a table folder (`<table>/data.json`).
 - **Schema-style fields** — `text`, `number`, `bool`, `date`, `datetime`, `json`, `choice`, `multiChoice`, `primaryKey`, phantom `T` inference, and Standard Schema validation.
 - **Plain record reads** — `getRecord` / `getRecords` return normal typed objects/arrays; filter, sort, and project them in memory with ordinary JavaScript.
-- **Opt-in retry policy** — rescues transient `locked`/`io-error` failures on reads; writes and deletes require explicit opt-in.
+- **Opt-in retry policy** — rescues transient `locked`/`io-error`/`invalid-state` failures on reads; writes and deletes require explicit opt-in.
 - **Optimistic concurrency** — records carry a `$rev`; pass it as `ifMatch` to reject stale writes.
 - **Soft delete / trash** — move deleted records into `<table>/.meta/trash/` and restore or purge them.
 - **Managed timestamps + history** — optional `createdAt`/`updatedAt` fields and per-record snapshots.
 - **Live change detection** — Chromium `FileSystemObserver`-backed `table.watch(...)`.
 - **Persisted handles** — store the picked root in IndexedDB and auto-load it on the next visit.
-- Zero runtime dependencies beyond `@standard-schema/spec` (type-only).
+- Zero runtime code dependencies — the only dependency is `@standard-schema/spec` (imported for types only).
 
 ## Installation
 
@@ -129,6 +129,8 @@ Every table folder contains `.meta/table.json`, created lazily before mutations
 }
 ```
 
+`history` and `timestamps` are only emitted when enabled.
+
 - `kind` is `"folder"` or `"single-file"`.
 - `version` defaults to the root manifest version; override with
   `schemaVersion`.
@@ -147,7 +149,7 @@ Every table folder contains `.meta/table.json`, created lazily before mutations
 | `date(name)` / `datetime(name)` | ISO string | `Date \| null` |
 | `choice(name, { choices })` | string | the choice literal \| `null` |
 | `multiChoice(name, { choices })` | string array | `string[]` (missing ≡ `[]`) |
-| `json(name, { schema })` | any JSON | the schema's output type \| `null` |
+| `json(name, { schema })` | any JSON | the schema's output type `T` (runtime value may be `null` when unset) |
 | `primaryKey(name = "id")` | string | `string` |
 
 Fields accept an optional Standard Schema `schema` option:
@@ -511,7 +513,7 @@ stop();
 
 ## Sync engine
 
-`FileSystemTable` structurally satisfies the generic offline sync engine's `SyncTable` contract (`entitySetName`, `primaryKey`, `fields`, `getPrimaryId`, CRUD). The package exports `syncTableCompat` as a compile-time/runtime assertion, matching `sharepoint-schema`.
+`FileSystemTable` structurally satisfies the generic offline sync engine's `SyncTable` contract (`entitySetName`, `primaryKey`, `fields`, `getPrimaryId`, CRUD). The package exports `syncTableCompat` as a compile-time/runtime assertion (SharePoint has an equivalent private compile-time check, not an exported symbol).
 
 ## Development
 

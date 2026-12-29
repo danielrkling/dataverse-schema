@@ -440,12 +440,16 @@ export class DataverseTable<TProperties extends GenericProperties> implements Va
   }
 
   /**
-   * Creates a new record in Dataverse and returns its generated GUID.
+   * Creates a new record in Dataverse and returns the created record transformed
+   * from the server response (including its generated primary key and `$etag`).
    *
    * @param value The record data (partial — primary key is auto-generated).
+   * @returns The transformed created record. Use `getPrimaryId(created)` or the
+   * primary-key field to obtain its id.
    *
    * @example
-   * const newId = await Person.createRecord({ name: "John", age: 30 });
+   * const created = await Person.createRecord({ name: "John", age: 30 });
+   * const newId = Person.getPrimaryId(created);
    */
   async createRecord(value: Partial<Infer<TProperties>>, options?: MutationOptions): Promise<Infer<TProperties>> {
     const record = await this.client.postRecord(

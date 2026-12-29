@@ -4,6 +4,11 @@ export type BrowserTestConfig = {
   collectionNav: string
   altKeyAttribute?: string
   globalOptionSet?: string
+  /**
+   * Enables the destructive `provision` suite, which creates and deletes a
+   * uniquely named custom table. Off by default.
+   */
+  allowProvisioning?: boolean
 }
 
 declare global {
@@ -26,6 +31,7 @@ const paramMap: Record<string, keyof BrowserTestConfig> = {
   nav: "collectionNav",
   altkey: "altKeyAttribute",
   optionset: "globalOptionSet",
+  provision: "allowProvisioning",
 }
 
 export function loadConfig(): BrowserTestConfig {
@@ -33,7 +39,12 @@ export function loadConfig(): BrowserTestConfig {
   const overrides: Partial<BrowserTestConfig> = {}
   for (const [param, key] of Object.entries(paramMap) as Array<[string, keyof BrowserTestConfig]>) {
     const value = params.get(param)
-    if (value) overrides[key] = value
+    if (!value) continue
+    if (key === "allowProvisioning") {
+      overrides.allowProvisioning = value === "1" || value.toLowerCase() === "true"
+    } else {
+      ;(overrides as Record<string, unknown>)[key] = value
+    }
   }
   return { ...defaults, ...(window.__DV_TEST_CONFIG__ ?? {}), ...overrides }
 }

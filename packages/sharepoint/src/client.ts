@@ -224,7 +224,7 @@ export class SharePointClient {
      * Retrieves a single list item by id.
      *
      * @example
-     * await client.getRecord("Tasks", 12, "/?$select=Title")
+     * await client.getRecord("Tasks", 12, { query: "$select=Title" })
      */
     async getRecord(listTitle: string, id: ListItemId | number, options: GetRecordOptions = {}) {
         const resource = `${this.itemsPath(listTitle)}(${id})${this._q(options.query)}`;
@@ -240,7 +240,7 @@ export class SharePointClient {
      * Retrieves multiple list items (follows `d.__next` pagination).
      *
      * @example
-     * await client.getRecords("Tasks", "$select=Title&$top=10")
+     * await client.getRecords("Tasks", { query: "$select=Title&$top=10" })
      */
     async getRecords(
         listTitle: string,

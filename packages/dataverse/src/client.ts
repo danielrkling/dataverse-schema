@@ -291,11 +291,11 @@ export class DataverseClient {
     //
 
     /**
-     * Retrieves a single record by ID.
+     * Retrieves a single record by ID. Returns `null` when the record is not found.
      *
      * @example
      * const account = await client.getRecord("accounts", "00000000-0000-0000-0000-000000000001",
-     *   "$select=name,revenue")
+     *   { query: "$select=name,revenue" })
      */
     async getRecord(
         entitySetName: Name,
@@ -319,7 +319,7 @@ export class DataverseClient {
      *
      * @example
      * const accounts = await client.getRecords("accounts",
-     *   "$select=name,revenue&$filter=revenue gt 10000")
+     *   { query: "$select=name,revenue&$filter=revenue gt 10000" })
      */
     async getRecords(
         entitySetName: Name,
@@ -338,11 +338,10 @@ export class DataverseClient {
      * boundaries trigger HTTP requests. A `break` stops further requests.
      *
      * @param entitySetName The entity set to query (e.g. `"accounts"`).
-     * @param query OData query string (e.g. `"$select=name&$top=10"`).
-     * @param options Optional page-size control.
+     * @param options Query string (`query`), optional `pageSize`, and abort `signal`.
      *
      * @example
-     * for await (const account of client.iterateRecords("accounts", "$select=name", { pageSize: 100 })) {
+     * for await (const account of client.iterateRecords("accounts", { query: "$select=name", pageSize: 100 })) {
      *   console.log(account.name);
      * }
      */
@@ -362,11 +361,10 @@ export class DataverseClient {
      * want to iterate a page's array synchronously.
      *
      * @param entitySetName The entity set to query (e.g. `"accounts"`).
-     * @param query OData query string (e.g. `"$select=name&$top=10"`).
-     * @param options Optional page-size control.
+     * @param options Query string (`query`), optional `pageSize`, and abort `signal`.
      *
      * @example
-     * for await (const page of client.iteratePages("accounts", "$select=name", { pageSize: 100 })) {
+     * for await (const page of client.iteratePages("accounts", { query: "$select=name", pageSize: 100 })) {
      *   for (const account of page) console.log(account.name);
      * }
      */
@@ -669,7 +667,7 @@ export class DataverseClient {
      * const contacts = await client.getAssociatedRecords("accounts",
      *   "00000000-0000-0000-0000-000000000001",
      *   "contact_customer_accounts",
-     *   "$select=fullname,email")
+     *   { query: "$select=fullname,email" })
      */
     async getAssociatedRecords(
         entitySetName: Name,
@@ -695,7 +693,7 @@ export class DataverseClient {
      * const contact = await client.getAssociatedRecord("accounts",
      *   "00000000-0000-0000-0000-000000000001",
      *   "primarycontactid",
-     *   "$select=fullname,email")
+     *   { query: "$select=fullname,email" })
      */
     async getAssociatedRecord(
         entitySetName: Name,
@@ -907,12 +905,16 @@ export class DataverseClient {
     /**
      * Groups multiple requests into a batch for improved performance.
      * All fetch() calls inside the callback are collected and sent as a single
-     * HTTP request.
+     * HTTP request. While the callback runs those calls return `undefined`
+     * (their individual responses are not available inside the callback);
+     * the raw `$batch` response is returned after the request completes.
+     * Avoid table CRUD methods inside the callback — they expect a parsed
+     * server response and are not batch-aware.
      *
      * @example
      * await client.batch(async () => {
-     *   await client.getRecord("accounts", "id1", "$select=name");
-     *   await client.getRecord("accounts", "id2", "$select=name");
+     *   await client.getRecord("accounts", "id1", { query: "$select=name" });
+     *   await client.getRecord("accounts", "id2", { query: "$select=name" });
      * })
      */
     async batch(fn: () => Promise<void>) {
@@ -972,11 +974,14 @@ export class DataverseClient {
     /**
      * Groups multiple write operations into a change set within a batch.
      * All changes in a change set are committed atomically.
-     * If not already inside a batch, automatically wraps one.
+     * If not already inside a batch, automatically wraps one. GET/HEAD calls
+     * are rejected. Responses are unavailable inside the callback, so avoid
+     * `returnRepresentation: false` (which expects a returned id) and table
+     * CRUD methods here.
      *
      * @example
      * await client.changeset(async () => {
-     *   await client.postRecord("accounts", { name: "New" }, { returnRepresentation: false });
+     *   await client.postRecord("accounts", { name: "New" });
      *   await client.patchRecord("accounts", "id", { name: "Updated" });
      * })
      */

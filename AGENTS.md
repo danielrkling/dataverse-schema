@@ -61,7 +61,7 @@ There is no linter or formatter configured. Do not add linting unless the user e
 - **Test structure**: Flat `test()` blocks (no `describe()` wrappers). Tests are organized by section using `// --- Section Name ---` comments
 - **Type tests**: `expectTypeOf` assertions live in `*typecheck*.test.ts` files. They are compile-time only and are verified via `npm run test:types` (vitest `--typecheck` mode). Compile-error assertions use `// @ts-expect-error` wrapped in never-invoked closures so they don't execute at runtime
 - **Some tests are skipped** with `test.skip` — do not un-skip them without understanding why they were skipped
-- **Browser integration tests**: live-org tests live in `test/browser/` and are bundled by `npm run build:browser-test` into `test/browser/dist/browser-test.js`, which is loaded inside a Dataverse page via a raw-GitHub `<script>` snippet. See `test/browser/README.md`. These are NOT vitest tests — they use a small custom runner with suites in `test/browser/suites/`
+- **Browser integration tests**: live-org tests live in `test/browser/` and are bundled by `npm run build:browser-test` into `test/browser/dist/browser-test.js`, which is loaded inside a Dataverse page via a raw-GitHub `<script>` snippet. See `test/browser/README.md`. These are NOT vitest tests — they use a small custom runner with suites in `test/browser/suites/`. Suites may define `setup` and `teardown` (teardown runs even after failures). The `provision` suite is opt-in (`allowProvisioning` / `?provision=1`) because it creates and deletes a custom table.
 
 ## Code Structure
 
@@ -138,7 +138,7 @@ test/
   browser/                     — Live-org integration harness (see test/browser/README.md)
     main.ts                    — Entry: config → tables → suites → reporter UI
     harness/                   — runner, reporter, assert, fixtures, tables, config
-    suites/                    — general, crud, query-odata, query-fetchxml, navigation, files-images, functions-actions, bulk, errors
+    suites/                    — general, crud, query-odata, query-fetchxml, navigation, files-images, functions-actions, bulk, errors, provision (opt-in, creates/deletes a custom table)
     tanstack/                  — TanStack DB offline/cross-tab suites and db-helper
     dist/browser-test.js       — Committed bundle loaded via raw-GitHub <script> snippet
     dist/browser-db-test.js    — Committed TanStack DB bundle
