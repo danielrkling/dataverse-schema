@@ -2,6 +2,27 @@
 
 All notable changes to `dataverse-schema` are documented here.
 
+## 2.2.0
+
+### Added
+
+- `createBatch(client)` — standalone, tree-shakeable explicit `$batch` builder
+  with awaitable per-operation handles, parsed responses, changesets with
+  Content-ID references, typed `batch.table(Table)` integration (including
+  deferred `afterSave` hooks), and `DataverseBatchError` for
+  `throwOnError: true`.
+- Shared `Prefer` header resolution/merging helpers (`src/prefer.ts`).
+- README and API docs for the batch builder.
+
+### Fixed
+
+- TanStack DB collection adapters now reconcile local mutations into the
+  originating tab's synced state, so a deleted row no longer reappears after
+  the optimistic mutation completes and before the next remote refresh (both
+  online `syncCollectionOptions` and offline `offlineCollectionOptions`).
+- The online adapter now also aborts its own in-flight pull on local mutation,
+  matching the cross-tab `ABORT_ACTIVE_FETCHES` behavior.
+
 ## 2.1.1
 
 ### Changed

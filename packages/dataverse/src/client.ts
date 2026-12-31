@@ -1,31 +1,11 @@
 import { DataverseKey, GUID } from "./types";
 import { getName, Name, toTimestampValue } from "./util";
 import { wrapString } from "./util";
+import { mergePrefer, resolvePrefer, type PreferOption } from "./prefer";
+
+export type { PreferOption } from "./prefer";
 
 const parenthesesRegEx = /\(([^)]+)\)/;
-
-/**
- * A single Prefer value — either a raw string or a structured object
- * for annotations and page size.
- *
- * @example
- * // String form
- * const options: PreferOption[] = ["return=representation", "odata.track-changes"];
- *
- * @example
- * // Object form for annotations
- * const options: PreferOption[] = [{ annotations: "*" }];
- *
- * @example
- * // Object form for page size
- * const options: PreferOption[] = [{ maxPageSize: 500 }];
- */
-export type PreferOption =
-    | "return=representation"
-    | "respond-async"
-    | "odata.track-changes"
-    | { annotations: "*" | string[] }
-    | { maxPageSize: number };
 
 export type RequestOptions = { signal?: AbortSignal };
 export type QueryRequestOptions = RequestOptions & { query?: string };
@@ -168,7 +148,7 @@ export class DataverseClient {
                 ...(impersonateByUserId ? { MSCRMCallerID: impersonateByUserId } : {}),
                 ...(impersonateByAAId ? { CallerObjectId: impersonateByAAId } : {}),
                 ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                ...(prefer?.length ? { Prefer: this._resolvePrefer(prefer) } : {}),
+                ...(prefer?.length ? { Prefer: resolvePrefer(prefer) } : {}),
                 ...(consistency ? { Consistency: consistency } : {}),
                 ...(solutionUniqueName ? { "MSCRM.SolutionUniqueName": solutionUniqueName } : {}),
                 ...(suppressDuplicateDetection !== undefined ? { "MSCRM.SuppressDuplicateDetection": String(suppressDuplicateDetection) } : {}),
@@ -234,33 +214,6 @@ export class DataverseClient {
     // --- PRIVATE HELPER METHODS ---
     //
 
-    private _resolvePrefer(prefer: PreferOption[]): string {
-        return prefer
-            .map((p) => {
-                if (typeof p === "string") return p;
-                if ("annotations" in p) {
-                    const v = Array.isArray(p.annotations) ? p.annotations.join(",") : p.annotations;
-                    return `odata.include-annotations="${v}"`;
-                }
-                if ("maxPageSize" in p) return `odata.maxpagesize=${p.maxPageSize}`;
-                return "";
-            })
-            .filter(Boolean)
-            .join(",");
-    }
-
-    /** Merges per-operation preferences with the client defaults without duplicates. */
-    private _mergePrefer(required: string[] = [], excluded: string[] = []): string {
-        const keyOf = (value: string) => value.split("=")[0]!.trim().toLowerCase();
-        const replaced = new Set([...required, ...excluded].map(keyOf));
-        const merged = this._resolvePrefer(this.options.prefer ?? [])
-            .split(",")
-            .map((value) => value.trim())
-            .filter((value) => value && !replaced.has(keyOf(value)));
-        merged.push(...required);
-        return merged.join(",");
-    }
-
     private async *_iteratePages(
         resource: string,
         pageSize?: number,
@@ -268,7 +221,7 @@ export class DataverseClient {
     ): AsyncGenerator<any[]> {
         const extraHeaders: Record<string, string> = {};
         if (pageSize) {
-            extraHeaders["Prefer"] = this._mergePrefer([`odata.maxpagesize=${pageSize}`]);
+            extraHeaders["Prefer"] = mergePrefer(this.options.prefer, [`odata.maxpagesize=${pageSize}`]);
         }
         let nextLink: string | undefined = resource;
         while (nextLink) {
@@ -405,8 +358,8 @@ export class DataverseClient {
             value = { ...value, overriddencreatedon: toTimestampValue(options.overriddenCreatedOn) };
         }
         const prefer = returnRepresentation
-            ? this._mergePrefer(["return=representation"])
-            : this._mergePrefer([], ["return=representation"]);
+            ? mergePrefer(this.options.prefer, ["return=representation"])
+            : mergePrefer(this.options.prefer, [], ["return=representation"]);
         const result = await this.fetch(this._resource(getName(entitySetName), options.query), {
             method: "POST",
             // An explicit empty value also suppresses a client-level
@@ -435,7 +388,7 @@ export class DataverseClient {
         value: object,
         options: PatchRecordOptions = {},
     ) {
-        const extraHeaders: Record<string, string> = { Prefer: this._mergePrefer(["return=representation"]) };
+        const extraHeaders: Record<string, string> = { Prefer: mergePrefer(this.options.prefer, ["return=representation"]) };
         if (options.ifMatch) extraHeaders["If-Match"] = options.ifMatch;
         if (options.ifNoneMatch) extraHeaders["If-None-Match"] = options.ifNoneMatch;
         return this.fetch(this._resource(`${getName(entitySetName)}(${id})`, options.query), {

@@ -1,6 +1,6 @@
 {
   "name": "dataverse-schema",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "description": "A Schema library designed for Microsoft Dataverse to aid in Web API calls",
   "type": "module",
   "sideEffects": false,

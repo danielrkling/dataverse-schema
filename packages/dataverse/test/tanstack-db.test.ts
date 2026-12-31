@@ -4,7 +4,8 @@ import { expect, test } from "vitest";
 // no indexedDB global, so the in-memory shim (installed as a dev dependency)
 // stands in for the browser API.
 import "fake-indexeddb/auto";
-import { serializeMutation } from "../src/sync/tanstack";
+import { createCollection } from "@tanstack/db";
+import { offlineCollectionOptions, serializeMutation, syncCollectionOptions } from "../src/sync/tanstack";
 import { isConcurrencyError, isKeyViolation, SyncEngine, type QueuedMutation } from "../src/sync";
 import { DataverseHttpError } from "../src";
 import { DataverseClient } from "../src/client";
@@ -102,6 +103,118 @@ test("serializeMutation preserves binary payloads (file/image upload channels)",
   expect(cloned.changes.doc.name).toBe("report.pdf");
   await expect(cloned.changes.photo.data.text()).resolves.toBe("binary");
   db.close();
+});
+
+// --- local mutation reconciliation (deleted row must not reappear) ---
+
+async function waitForCondition(check: () => boolean, timeoutMs = 2000): Promise<void> {
+  const start = Date.now();
+  while (!check()) {
+    if (Date.now() - start > timeoutMs) throw new Error("Timed out waiting for condition");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+test("online collection keeps a deleted row removed after the mutation completes", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    value: { onLine: true },
+    configurable: true,
+  });
+  let rows = [{ id: "row-1", name: "Ada", $etag: 'W/"1"' }];
+  const table = {
+    entitySetName: "contacts",
+    primaryKey: { key: "id" },
+    fields: { id: {}, name: {} },
+    getPrimaryId: (v: any) => v.id,
+    getRecord: async (id: string) => rows.find((r) => r.id === id),
+    createRecord: async (v: any) => v,
+    updateRecord: async (id: string, changes: any) => ({ ...rows.find((r) => r.id === id), ...changes }),
+    deleteRecord: async (id: string) => { rows = rows.filter((r) => r.id !== id); },
+    getRecords: async () => [...rows],
+    iterateRecords: async function* () { for (const r of rows) yield r; },
+  };
+  const collection = createCollection(syncCollectionOptions({
+    table: table as any,
+    id: `test-online-delete-${Date.now()}`,
+    syncInterval: 10_000,
+  })) as any;
+  try {
+    await waitForCondition(() => collection.get("row-1") != null);
+    const tx = collection.delete("row-1");
+    await tx.isPersisted.promise;
+    // The stale synced row must not resurface once the optimistic mutation is
+    // dropped — and no remote pull should be required to hide it.
+    await waitForCondition(() => collection.get("row-1") == null, 500);
+  } finally {
+    collection.cleanup();
+    if (descriptor) Object.defineProperty(globalThis, "navigator", descriptor);
+    else delete (globalThis as { navigator?: unknown }).navigator;
+  }
+});
+
+test("offline collection keeps a deleted row removed while offline", async () => {
+  const navDescriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      onLine: true,
+      locks: { request: async (_name: string, cb: () => Promise<void>) => cb() },
+    },
+    configurable: true,
+  });
+  const winDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const docDescriptor = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const noop = () => undefined;
+  Object.defineProperty(globalThis, "window", {
+    value: { addEventListener: noop, removeEventListener: noop },
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "document", {
+    value: { visibilityState: "visible", addEventListener: noop, removeEventListener: noop },
+    configurable: true,
+  });
+  const rows = [{ id: "row-1", name: "Ada", $etag: 'W/"1"' }];
+  const table = {
+    entitySetName: "contacts",
+    primaryKey: { key: "id" },
+    fields: { id: {}, name: {} },
+    getPrimaryId: (v: any) => v.id,
+    getRecord: async (id: string) => rows.find((r) => r.id === id),
+    createRecord: async (v: any) => v,
+    updateRecord: async (id: string, changes: any) => ({ ...rows.find((r) => r.id === id), ...changes }),
+    deleteRecord: async (id: string) => { rows.splice(rows.findIndex((r) => r.id === id), 1); },
+    getRecords: async () => [...rows],
+    iterateRecords: async function* () { for (const r of rows) yield r; },
+  };
+  const db = new SyncEngine({ name: `test-offline-delete-${Date.now()}`, tables: [table as any], version: 1 });
+  const collection = createCollection(offlineCollectionOptions(db, {
+    table: table as any,
+    id: `test-offline-delete-coll-${Date.now()}`,
+    syncInterval: 10_000,
+  })) as any;
+  try {
+    await waitForCondition(() => collection.get("row-1") != null);
+    // Go offline so the queued delete cannot be flushed and no remote refresh
+    // can mask the bug: the local synced state itself must drop the row.
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        onLine: false,
+        locks: { request: async (_name: string, cb: () => Promise<void>) => cb() },
+      },
+      configurable: true,
+    });
+    const tx = collection.delete("row-1");
+    await tx.isPersisted.promise;
+    await waitForCondition(() => collection.get("row-1") == null, 500);
+  } finally {
+    db.close();
+    if (navDescriptor) Object.defineProperty(globalThis, "navigator", navDescriptor);
+    else delete (globalThis as { navigator?: unknown }).navigator;
+    if (winDescriptor) Object.defineProperty(globalThis, "window", winDescriptor);
+    else delete (globalThis as { window?: unknown }).window;
+    if (docDescriptor) Object.defineProperty(globalThis, "document", docDescriptor);
+    else delete (globalThis as { document?: unknown }).document;
+  }
 });
 
 // --- isConcurrencyError ---

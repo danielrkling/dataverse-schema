@@ -32,6 +32,18 @@ export type TanstackSyncTable = SyncTable & {
 const defaultGetEtag: EtagReader = (value) => value?.["$etag"];
 
 /**
+ * Local outcome of a committed mutation, applied to the collection's synced
+ * state in the originating tab (the tab's own BroadcastChannel posts never
+ * come back to it).
+ */
+type LocalSyncMutation<TRow> = {
+    type: "insert" | "update" | "delete";
+    key: any;
+    value?: TRow;
+    original?: TRow;
+};
+
+/**
  * Creates indexes on the collection for the primary key plus every key listed
  * in `indexKeys`. These are the columns correlated joins/live subqueries
  * (`materialize`) filter on, so having them indexed keeps the includes
@@ -135,6 +147,12 @@ export function syncCollectionOptions<TRow extends object>(
     let syncFn: (() => Promise<void>) | null = null;
     let syncInFlight = false;
     let syncController: AbortController | undefined;
+    // Captured from the sync closure so local mutations can write their outcome
+    // into the collection's synced state in THIS tab. BroadcastChannel does not
+    // deliver a tab's own messages, so without this the optimistic row is
+    // dropped when the mutation completes and the stale synced row resurfaces
+    // until the next remote pull deletes it.
+    let applyLocalSyncWrite: ((mutation: LocalSyncMutation<TRow>) => void) | undefined;
 
     // Broadcast a set of mutations to sibling tabs so their collections update
     // without waiting for the next poll. Mirrors the offline adapter's wire format.
@@ -142,6 +160,7 @@ export function syncCollectionOptions<TRow extends object>(
         mutations: Array<{ id: string; type: string; key: any; value: any; entitySetName: string }>,
     ) => {
         if (disposed) return;
+        syncController?.abort();
         channel.postMessage({ type: "ABORT_ACTIVE_FETCHES" });
         channel.postMessage({ type: "MUTATIONS_ADDED", mutations });
     };
@@ -154,6 +173,7 @@ export function syncCollectionOptions<TRow extends object>(
             const record = await table.createRecord(mutation.modified);
             const key = table.getPrimaryId(record)!;
             results.push(key);
+            applyLocalSyncWrite?.({ type: "insert", key, value: record });
             serialized.push({ id: mutation.mutationId, type: "insert", key, value: record, entitySetName: collectionId });
         }
         broadcastMutations(serialized);
@@ -168,6 +188,7 @@ export function syncCollectionOptions<TRow extends object>(
             const record = await table.updateRecord(mutation.key, mutation.changes);
             const key = table.getPrimaryId(record)!;
             results.push(key);
+            applyLocalSyncWrite?.({ type: "update", key, value: record, original: mutation.original });
             // The returned record already carries the fresh concurrency token,
             // so the cross-tab broadcast keeps sibling tabs' optimistic state current.
             serialized.push({ id: mutation.mutationId, type: "update", key, value: record, entitySetName: collectionId });
@@ -187,6 +208,7 @@ export function syncCollectionOptions<TRow extends object>(
         for (const mutation of transaction.mutations) {
             await table.deleteRecord(mutation.key);
             results.push(mutation.key);
+            applyLocalSyncWrite?.({ type: "delete", key: mutation.key, original: mutation.original });
             serialized.push({ id: mutation.mutationId, type: "delete", key: mutation.key, value: undefined, entitySetName: collectionId });
         }
         broadcastMutations(serialized);
@@ -196,6 +218,22 @@ export function syncCollectionOptions<TRow extends object>(
     const syncConfig: SyncConfig<TRow> = {
         sync: ({ begin, write, commit, markReady, collection }) => {
             createDefaultIndexes(table, collection, indexKeys);
+            applyLocalSyncWrite = (mutation) => {
+                begin();
+                if (mutation.type === "delete") {
+                    const existing = collection.get(mutation.key) ?? mutation.original;
+                    if (existing) write({ type: "delete", value: existing });
+                } else if (mutation.type === "update") {
+                    if (mutation.original ?? collection.get(mutation.key)) {
+                        write({ type: "update", value: mutation.value! });
+                    } else {
+                        write({ type: "insert", value: mutation.value! });
+                    }
+                } else {
+                    write({ type: "insert", value: mutation.value! });
+                }
+                commit();
+            };
             const handleTabMessage = (event: MessageEvent) => {
                 if (disposed) return;
                 if (event.data?.type === "ABORT_ACTIVE_FETCHES") {
@@ -274,7 +312,9 @@ export function syncCollectionOptions<TRow extends object>(
                     commit();
 
                 } catch (err) {
-                    console.warn(`[sync-collection] sync failed for "${collectionId}":`, err);
+                    if (!syncController?.signal.aborted) {
+                        console.warn(`[sync-collection] sync failed for "${collectionId}":`, err);
+                    }
                 } finally {
                     syncInFlight = false;
                     syncController = undefined;
@@ -401,6 +441,10 @@ export function offlineCollectionOptions<TRow extends object>(
     let activeSync: Promise<void> | undefined;
     let syncQueued = false;
     let disposed = false;
+    // Captured from the sync closure: local mutations reconcile the synced
+    // state in this tab so dropping the optimistic mutation doesn't reveal the
+    // stale row (BroadcastChannel does not echo to the sender).
+    let applyLocalSyncWrite: ((mutation: LocalSyncMutation<TRow>) => void) | undefined;
 
     const runSync = async () => {
         if (disposed) return;
@@ -449,6 +493,22 @@ export function offlineCollectionOptions<TRow extends object>(
     const syncConfig: SyncConfig<TRow> = {
         sync: ({ begin, write, commit, markReady, collection }) => {
             createDefaultIndexes(table, collection, indexKeys);
+            applyLocalSyncWrite = (mutation) => {
+                begin();
+                if (mutation.type === "delete") {
+                    const existing = collection.get(mutation.key) ?? mutation.original;
+                    if (existing) write({ type: "delete", value: existing });
+                } else if (mutation.type === "update") {
+                    if (mutation.original ?? collection.get(mutation.key)) {
+                        write({ type: "update", value: mutation.value! });
+                    } else {
+                        write({ type: "insert", value: mutation.value! });
+                    }
+                } else {
+                    write({ type: "insert", value: mutation.value! });
+                }
+                commit();
+            };
             // The collection must become ready even when the remote sync is
             // skipped (offline at load, hidden tab). Otherwise anything
             // awaiting collection readiness hangs forever.
@@ -595,6 +655,18 @@ export function offlineCollectionOptions<TRow extends object>(
         // 2. Queue mutations into IndexedDB
         const serialized = transaction.mutations.map(v => serializeMutation(engine, v, table.entitySetName));
         await engine.queueMutations(serialized);
+        // Reconcile this tab's synced state with the queued local mutations:
+        // the BroadcastChannel post below only reaches sibling tabs, so without
+        // this the optimistic row would be dropped on completion and the stale
+        // synced row would reappear until the next remote sync.
+        for (const mutation of transaction.mutations) {
+            applyLocalSyncWrite?.({
+                type: mutation.type,
+                key: mutation.key,
+                value: mutation.modified as TRow,
+                original: mutation.original as TRow,
+            });
+        }
         engine.channel.postMessage({ type: "MUTATIONS_ADDED", mutations: serialized });
 
         // 4. Request sync cycle

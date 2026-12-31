@@ -69,6 +69,8 @@ There is no linter or formatter configured. Do not add linting unless the user e
 packages/dataverse/src/
   index.ts                     — barrel re-exports the public API (client, table, fields, query builders, util, types, functions)
   client.ts                    — DataverseClient: HTTP client for Dataverse Web API (auth, CRUD, batch, functions/actions)
+  batch.ts                     — createBatch(client): standalone explicit `$batch` builder with operation handles, changesets/Content-ID refs, multipart parser, and typed `batch.table(Table)` integration with deferred afterSave hooks (tree-shakeable export)
+  prefer.ts                    — shared Prefer header resolution/merging helpers (used by client + batch)
   table.ts                     — DataverseTable class (schema + CRUD + query methods) and DataverseIntersectTable
   fields.ts                    — Field classes (StringField, NumberField, ChoiceField, etc.), factory functions, navigation properties, valibot-based ValidationSchema
   functions.ts                 — Dataverse function wrappers (WhoAmI, RetrieveTotalRecordCount, RetrieveChoices, RetrieveAadUserRoles, mapChoices)

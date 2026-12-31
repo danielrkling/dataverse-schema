@@ -140,8 +140,9 @@ const client = new DataverseClient({
 | `executeBoundAction(entitySet, actionName, params?, id?)` | Bound action |
 | `executeFunction(functionName, params?)` | Unbound function |
 | `executeBoundFunction(entitySet, id, functionName, params?)` | Bound function |
-| `batch(fn)` | Group multiple requests into a `$batch` call |
-| `changeset(fn)` | Group requests into a transactional changeset within a batch |
+| `createBatch(client)` | Explicit `$batch` builder with operation handles (`client.batch(fn)` is the legacy callback form) |
+| `batch(fn)` | Legacy callback form — group requests into a `$batch` call |
+| `changeset(fn)` | Legacy callback form — group writes into a transactional changeset |
 | `getImageFullSizeURL(entitySet, id, propName)` | Full-size image URL |
 | `getImageDownloadURL(entitySet, id, propName)` | Download image URL |
 
@@ -484,20 +485,75 @@ The enum-like factories validate membership out of the box: `list()` rejects val
 
 ## Batching
 
+Use `createBatch(client)` for an explicit `$batch` builder with operation handles and true per-operation results. It is a standalone export so the serializer, parser and operation classes are tree-shaken away when unused.
+
 ```typescript
-// batch()/changeset() collect client.fetch() calls; use client methods directly.
-// Table CRUD methods transform the server response, which is absent inside a batch.
-await client.batch(async () => {
-  await client.postRecord("people", { fullname: "Alice", person_age: 30 });
-  await client.postRecord("people", { fullname: "Bob", person_age: 25 });
+import { createBatch } from "dataverse-schema";
+
+const batch = createBatch(client);
+const account = batch.getRecord("accounts", id, { query: "$select=name" });
+const updated = batch.patchRecord("accounts", id, { name: "Updated" });
+
+const result = await batch.execute();
+// result: { operations, responses, raw, ok, failed }
+
+console.log(await account); // parsed response body, same shape as client.getRecord
+console.log(await updated);
+account.response?.status;  // 200; .response has { status, statusText, ok, headers, body, text, entityId }
+```
+
+Each `BatchOperation` is awaitable after `execute()` resolves. A failed operation rejects its handle with `DataverseHttpError`; pass `{ throwOnError: true }` to make `execute()` throw a `DataverseBatchError` carrying `failedOperations`, `responses`, and `raw`. Since the whole batch is one HTTP request, pass `signal` to `execute({ signal })`.
+
+### Changesets
+
+```typescript
+const batch = createBatch(client);
+const cs = batch.changeset();
+
+const created = cs.postRecord("accounts", { name: "Parent" });
+const linked = cs.postRecord("contacts", {
+  fullname: "Child",
+  "parentcustomerid_account@odata.bind": `accounts(${created.reference})`,
 });
 
-// Transactional changeset
-await client.changeset(async () => {
-  await client.postRecord("people", { fullname: "Charlie" });
-  await client.postRecord("addresses", { street_Address: "123 Main" });
-});
+await batch.execute();
+// created.contentId === "1"; created.reference === "$1"
 ```
+
+Changesets expose write operations only, and `cs.request()` rejects `GET`/`HEAD`. Responses are flattened back onto the handles in order.
+
+### Supported operations
+
+The batch mirrors the single-request client methods: `getRecord`, `postRecord`, `patchRecord`, `deleteRecord`, `updatePropertyValue`, `deletePropertyValue`, `getPropertyValue`, `getAssociatedRecord`, associations, `activateRecord`/`deactivateRecord`, actions/functions, bulk operations (`createMultiple`, `updateMultiple`, `deleteMultiple`), plus raw `request(resource, { method, headers, body })`. Objects passed as `body` to `request` are JSON-stringified.
+
+### Table-level operations
+
+`batch.table(Table)` returns a typed builder that runs the table's field transforms on writes, transforms responses back into `Infer<typeof Table>`, and returns strongly typed handles. It also works inside changesets (`changeset.table(Table)`), including Content-ID references.
+
+```typescript
+const batch = createBatch(client);
+const people = batch.table(Person);
+
+const created = people.createRecord({ name: "Alice", age: 30 });
+const updated = people.updateRecord("guid-1", { name: "Alicia" });
+const upserted = people.upsertRecord(undefined, { name: "Bob" });
+const fetched = people.getRecord("guid-1");
+const deleted = people.deleteRecord("guid-2", { ifMatch: 'W/"2"' });
+const activated = people.activateRecord("guid-1");
+const renamed = people.updatePropertyValue("name", "guid-1", "Alicia");
+const cleared = people.deletePropertyValue("age", "guid-1");
+const linked = people.associateRecord("primaryAddress", "guid-1", "addr-1");
+const unlinked = people.dissociateRecord("primaryAddress", "guid-1");
+
+await batch.execute();
+const alice = await created; // Infer<typeof Person>
+```
+
+`createRecord`, `updateRecord`, `upsertRecord`, `deleteRecord`, `activateRecord`, `deactivateRecord`, `getRecord`, `updatePropertyValue`, `deletePropertyValue`, `associateRecord` and `dissociateRecord` are supported.
+
+Table operations run `transformValueToDataverse` before serialization and `transformValueFromDataverse` after parsing. Field `afterSave` hooks (file/image uploads or clears, lookup/collection navigation upserts and associations) cannot be represented as batch parts, so `execute()` runs them after the `$batch` response as follow-up requests; an `afterSave` failure marks that operation failed. `updatePropertyValue` rejects file/image and navigation fields (use uploads/associations outside the batch or the typed `associateRecord`/`dissociateRecord` methods).
+
+The legacy callback-based `client.batch(fn)` / `client.changeset(fn)` remains available for compatibility, but individual responses are unavailable inside the callback and only the raw `$batch` text is returned.
 
 ## Table Composition
 

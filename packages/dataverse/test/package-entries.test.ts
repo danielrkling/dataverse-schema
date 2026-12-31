@@ -13,6 +13,7 @@ import * as tanstack from "../src/sync/tanstack";
 test("root entry exposes the Dataverse API but not the offline engine", () => {
   expect(typeof root.DataverseClient).toBe("function");
   expect(typeof root.DataverseTable).toBe("function");
+  expect(typeof root.createBatch).toBe("function");
   expect("SyncEngine" in root).toBe(false);
   expect("dataverseSyncEngine" in root).toBe(false);
   expect("offlineCollectionOptions" in root).toBe(false);

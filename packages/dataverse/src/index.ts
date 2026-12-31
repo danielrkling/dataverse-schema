@@ -1,4 +1,5 @@
 export * from "./client";
+export * from "./batch";
 export * from './functions';
 export * from './schema';
 export * from './fields';
